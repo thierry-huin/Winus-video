@@ -12,7 +12,11 @@ services:
       - hls-data:/app/data/hls
     ports:
       - "${RTP_MIN_PORT:-10201}-${RTP_MAX_PORT:-10400}:${RTP_MIN_PORT:-10201}-${RTP_MAX_PORT:-10400}/udp"
-      - "10502-10600:10502-10600/udp"
+      # SRT contribution inputs in 'listener' mode (see services/srt-ingest-manager.js
+      # and the 'listen_port' field of each srt_inputs row) -- this range only
+      # needs to be reachable at all if you actually configure a listener-mode
+      # input; 'caller' mode (this server dials out) needs no inbound port.
+      - "${SRT_LISTEN_MIN_PORT:-10501}-${SRT_LISTEN_MAX_PORT:-10600}:${SRT_LISTEN_MIN_PORT:-10501}-${SRT_LISTEN_MAX_PORT:-10600}/udp"
     networks:
       - video-net
 

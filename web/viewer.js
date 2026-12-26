@@ -410,6 +410,15 @@ async function handleMessage(msg) {
       }
       break;
     }
+    case 'ambientLevel': {
+      // Admin-only push (see signaling.js): ambient audio level for the
+      // stream, mirror of pgmLevels above but a single value per stream
+      // (no per-slot breakdown) -- see renderAdminStreamsList's ambient-vu-
+      // meter element. Same no-op-if-not-rendered safety as pgmLevels.
+      const segments = getVuSegments(`ambient-vu-${msg.streamId}`, ADMIN_VU_SEGMENT_COUNT);
+      if (segments.length) renderSegmentedMeter(segments, dbLevelToPercent(msg.level));
+      break;
+    }
     case 'pgmPeerChanged': {
       // Cross-monitor: another PGM slot on our stream just took a producer or
       // lost one. Only relevant while WE are ourselves an active PGM speaker
@@ -1591,15 +1600,19 @@ function applyAudioBufferTarget() {
 function toggleAdmin() {
   const p = document.getElementById('admin-panel');
   const isAdmin = ['admin', 'superadmin'].includes(userRole);
-  // User Management (create/delete users, Reset Server) stays strictly
-  // admin/superadmin-only -- a 'publisher' only ever gets this panel open
-  // to reach the Streams list's guest-link buttons (see
+  // User Management (create/delete users, Reset Server) and SRT inputs both
+  // stay strictly admin/superadmin-only -- a 'publisher' only ever gets this
+  // panel open to reach the Streams list's guest-link buttons (see
   // renderAdminStreamsList's per-role gating below).
   const userMgmt = document.getElementById('user-mgmt-panel');
   if (userMgmt) userMgmt.style.display = isAdmin ? 'block' : 'none';
+  const srtPanel = document.getElementById('srt-inputs-panel');
+  if (srtPanel) srtPanel.style.display = isAdmin ? 'block' : 'none';
+  const srtOutputsPanel = document.getElementById('srt-outputs-panel');
+  if (srtOutputsPanel) srtOutputsPanel.style.display = isAdmin ? 'block' : 'none';
   p.style.display = p.style.display === 'none' ? 'block' : 'none';
   if (p.style.display === 'block') {
-    if (isAdmin) loadUsers();
+    if (isAdmin) { loadUsers(); loadSrtInputs(); loadSrtOutputs(); }
     renderAdminStreamsList();
   }
 }
@@ -1614,6 +1627,31 @@ setInterval(() => {
   const p = document.getElementById('admin-panel');
   if (p && p.style.display === 'block') renderAdminStreamsList();
 }, 3000);
+
+// Same belt-and-suspenders rationale as above, for the "Entradas SRT" panel:
+// unlike the Streams list (pushed live over the signaling WS, see
+// broadcastStreams), SRT input connection status (connected/reconnecting,
+// see srt-ingest-manager.js's getStatus()) is only ever computed on demand
+// by the REST API -- loadSrtInputs() was previously only called once, when
+// the admin panel is first opened, so "Esperando conexi\u00f3n..." could get
+// stuck on screen forever even after the input actually connected. This is
+// a real network call (unlike the cheap from-cache re-render above), so it
+// runs on its own, slightly less aggressive cadence.
+setInterval(() => {
+  const isAdmin = ['admin', 'superadmin'].includes(userRole);
+  if (!isAdmin) return;
+  const p = document.getElementById('admin-panel');
+  const srtPanel = document.getElementById('srt-inputs-panel');
+  if (p && p.style.display === 'block' && srtPanel && srtPanel.style.display !== 'none') {
+    loadSrtInputs();
+  }
+  // Same rationale as above, for the "Salidas SRT" panel (srt-output-manager.js's
+  // isRunning() status is likewise only ever computed on demand by the REST API).
+  const srtOutputsPanel = document.getElementById('srt-outputs-panel');
+  if (p && p.style.display === 'block' && srtOutputsPanel && srtOutputsPanel.style.display !== 'none') {
+    loadSrtOutputs();
+  }
+}, 4000);
 
 // QC editorial incident reporting now lives entirely in the dedicated
 // /qc.html + qc.js app (see the plan this was migrated to) -- the embedded
@@ -1694,6 +1732,18 @@ async function setPgmVolume(streamId, slot, volume) {
     await request('setPgmVolume', { streamId, slot, volume: parseFloat(volume) });
   } catch (err) {
     console.error('No se pudo ajustar el volumen PGM:', err);
+  }
+}
+
+// Ambient-vs-PGM balance in the server-side program mix (see
+// mediasoup-manager.js/program-audio-mixer.js/.py's "volume" element on the
+// ambient branch) -- mirrors setPgmVolume above exactly, just a single
+// stream-wide value instead of one per PGM slot.
+async function setAmbientVolume(streamId, volume) {
+  try {
+    await request('setAmbientVolume', { streamId, volume: parseFloat(volume) });
+  } catch (err) {
+    console.error('No se pudo ajustar el volumen de ambiente:', err);
   }
 }
 
@@ -1798,11 +1848,41 @@ function renderAdminStreamsList() {
         <span class="hls-link-status" data-stream="${s.streamId}" style="font-size:var(--text-sm); color:var(--color-text-muted); min-width:100px;"></span>
         <button onclick="copyHlsLink('${s.streamId}')" style="background:var(--color-surface-raised); color:var(--color-text); font-size:var(--text-sm); padding:var(--space-xs) var(--space-md);"
           title="Copiar enlace HLS (para reproducir en Smart TV/WebOS)">Copiar HLS</button>`;
+    // Server-side program audio mix (ambiente + PGM -> una sola señal de
+    // programa, ver program-audio-mixer.js): disponible para CUALQUIER
+    // stream manejable, de cámara o SRT -- separado del toggle persistido
+    // específico de cada entrada SRT (ver renderSrtInputs), que es el que
+    // sobrevive un reinicio del backend.
+    const mixButton = canManage ? `
+        <button type="button" class="btn-srt-mix ${s.programAudioMixEnabled ? 'active' : ''}" onclick="toggleProgramAudioMix('${s.streamId}', ${!s.programAudioMixEnabled})"
+          style="font-size:var(--text-sm); padding:var(--space-xs) var(--space-md);"
+          title="Mezclar el PGM de los comentaristas con el audio ambiente en la se\u00f1al de programa">${s.programAudioMixEnabled ? '\ud83c\udf9a Mezclando PGM' : '\ud83c\udf9a Mezclar PGM'}</button>` : '';
+    // Ambient audio level meter (see srt-ingest-manager.js's GStreamer
+    // `level` element / mediasoup-manager.js's reportAmbientLevel, relayed
+    // as the 'ambientLevel' WS push, see handleMessage) -- same
+    // segmented-LED look as the per-slot PGM meters (renderPgmSlots), just a
+    // single meter for the stream's plain/pre-mix audio source. The fader
+    // next to it adjusts that SAME ambient signal's gain within the
+    // server-side program mix (see setAmbientVolume) -- separate from each
+    // commentator's own per-slot volume (renderPgmSlots) -- and is only
+    // actually audible while "Mezclar PGM" is on for this stream, same as a
+    // PGM slot's own volume slider is disabled when that slot is empty.
+    const ambientMeter = canManage ? `
+        <span style="display:flex; align-items:center; gap:var(--space-xs); font-size:var(--text-sm); color:var(--color-text-muted);" title="Nivel de audio ambiente (antes de mezclar PGM)">
+          Ambiente
+          <div id="ambient-vu-${s.streamId}" class="admin-vu-meter"></div>
+          <input type="range" min="0" max="200" value="${Math.round((s.ambientVolume ?? 1) * 100)}" ${s.programAudioMixEnabled ? '' : 'disabled'}
+            style="width:96px;"
+            onmousedown="adminPanelHoldStart()" onmouseup="adminPanelHoldEnd()"
+            ontouchstart="adminPanelHoldStart()" ontouchend="adminPanelHoldEnd()"
+            oninput="setAmbientVolume('${s.streamId}', this.value/100)" aria-label="Volumen de ambiente"
+            title="${s.programAudioMixEnabled ? 'Volumen de ambiente en la mezcla' : 'Activ\u00e1 \"Mezclar PGM\" para que este control tenga efecto'}">
+        </span>` : '';
     return `
     <div style="padding:var(--space-sm); border-bottom:1px solid var(--color-border);">
       <div style="display:flex; align-items:center; gap:var(--space-md);">
         <span style="flex:1; font-weight:var(--font-weight-bold);">${label}</span>${manageControls}
-        ${linkButtons}${hlsLinkButton}${forceStopBtn}
+        ${linkButtons}${hlsLinkButton}${mixButton}${ambientMeter}${forceStopBtn}
       </div>
       ${canManage ? renderTalkbackStatus(s) : ''}
       ${canManage ? renderPgmSlots(s) : ''}
@@ -2000,6 +2080,416 @@ async function resetServer() {
   } else {
     alert('Reset failed');
   }
+}
+
+// ── Server-side program audio mix (ambiente + PGM, see
+// backend/src/services/program-audio-mixer.js) ── ephemeral per-stream
+// toggle, same "survives reconnect but not a backend restart" model as the
+// HLS checkbox (see setHlsEnabled). Works for a camera stream (publisher
+// manages its own) or an SRT-origin one (admin/superadmin only, since those
+// have no owning publisher connection) -- gated identically server-side via
+// canManageStream.
+async function toggleProgramAudioMix(streamId, enabled) {
+  try {
+    await request('setProgramAudioMix', { streamId, enabled });
+  } catch (e) {
+    alert(`No se pudo ${enabled ? 'activar' : 'desactivar'} la mezcla de audio de programa: ${e.message}`);
+  }
+}
+
+// ── SRT contribution inputs (admin/superadmin only, see
+// backend/src/services/srt-ingest-manager.js) ──
+// null while creating a NEW input; set to that row's id while editing an
+// EXISTING one (see editSrtInput/saveSrtInput) -- the single add/edit form
+// is reused for both, same pattern as this file's other admin CRUD panels.
+let editingSrtInputId = null;
+// Populated by loadSrtInputs() on every refresh so editSrtInput(id) can look
+// up that row's current values without a second round-trip.
+let lastSrtInputs = [];
+
+function showAddSrtInput() {
+  editingSrtInputId = null;
+  document.getElementById('srt-form-title').textContent = 'Nueva entrada SRT';
+  document.getElementById('srt-form-submit-btn').textContent = 'Crear';
+  document.getElementById('add-srt-input-form').style.display = 'block';
+  document.getElementById('srt-stream-name').value = '';
+  document.getElementById('srt-stream-id').value = '';
+  document.getElementById('srt-stream-id').disabled = false;
+  document.getElementById('srt-stream-id').placeholder = 'ID personalizado (opcional, ej. cancha-1)';
+  document.getElementById('srt-mode').value = 'listener';
+  document.getElementById('srt-listen-port').value = '';
+  document.getElementById('srt-remote-host').value = '';
+  document.getElementById('srt-remote-port').value = '';
+  document.getElementById('srt-video-codec').value = 'h264';
+  document.getElementById('srt-latency-ms').value = '200';
+  document.getElementById('srt-passphrase').value = '';
+  document.getElementById('srt-passphrase').placeholder = 'Passphrase AES (opcional, 10-79 caracteres)';
+  document.getElementById('srt-pbkeylen').value = '16';
+  document.getElementById('srt-streamid').value = '';
+  document.getElementById('srt-streamid').placeholder = 'Stream ID (opcional, ej. #!::m=publish,r=SX02,u=Publish02,s=pass02)';
+  document.getElementById('srt-enabled').checked = true;
+  document.getElementById('srt-enabled').closest('label').style.display = 'inline-flex';
+  updateSrtModeFields();
+}
+
+// Pre-fills the SAME form (see showAddSrtInput) with an existing row's
+// values and switches it into "edit" mode (see saveSrtInput). streamId is
+// shown but DISABLED -- changing it after creation would orphan any guest/
+// HLS links or mediasoup state already keyed on the old one, so it's only
+// ever settable at creation time, same immutability as a camera stream's
+// own streamId.
+function editSrtInput(id) {
+  const row = lastSrtInputs.find((i) => i.id === id);
+  if (!row) return;
+  editingSrtInputId = id;
+  document.getElementById('srt-form-title').textContent = `Editar: ${row.stream_name}`;
+  document.getElementById('srt-form-submit-btn').textContent = 'Guardar cambios';
+  document.getElementById('add-srt-input-form').style.display = 'block';
+  document.getElementById('srt-stream-name').value = row.stream_name;
+  document.getElementById('srt-stream-id').value = row.stream_id;
+  document.getElementById('srt-stream-id').disabled = true;
+  document.getElementById('srt-mode').value = row.mode;
+  document.getElementById('srt-listen-port').value = row.listen_port || '';
+  document.getElementById('srt-remote-host').value = row.remote_host || '';
+  document.getElementById('srt-remote-port').value = row.remote_port || '';
+  document.getElementById('srt-video-codec').value = row.video_codec;
+  document.getElementById('srt-latency-ms').value = row.latency_ms;
+  // The real passphrase is never sent to the browser (see index.js's
+  // withSrtStatus) -- leave the field blank with a placeholder reflecting
+  // whether one is currently set; typing a new value replaces it, leaving
+  // it blank keeps whatever's already there (see saveSrtInput).
+  document.getElementById('srt-passphrase').value = '';
+  document.getElementById('srt-passphrase').placeholder = row.hasPassphrase
+    ? 'Cifrado activo \u2014 dejar vac\u00edo para no cambiarlo'
+    : 'Passphrase AES (opcional, 10-79 caracteres)';
+  document.getElementById('srt-pbkeylen').value = String(row.pbkeylen || 16);
+  // Same "never pre-filled, blank = no change" contract as passphrase above
+  // (see index.js's withSrtStatus masking / database.js's updateSrtInput).
+  document.getElementById('srt-streamid').value = '';
+  document.getElementById('srt-streamid').placeholder = row.hasSrtStreamId
+    ? 'Stream ID configurado \u2014 dejar vac\u00edo para no cambiarlo'
+    : 'Stream ID (opcional, ej. #!::m=publish,r=SX02,u=Publish02,s=pass02)';
+  // enabled/disabled is controlled by the dedicated Iniciar/Detener button
+  // in the list below, not by this form (the PUT route doesn't accept it).
+  document.getElementById('srt-enabled').closest('label').style.display = 'none';
+  updateSrtModeFields();
+}
+
+function hideSrtInputForm() {
+  document.getElementById('add-srt-input-form').style.display = 'none';
+  editingSrtInputId = null;
+}
+
+// Shows the listen-port field for 'listener' mode, or the remote host/port
+// fields for 'caller' mode -- never both, matching the mutually-exclusive
+// DB columns (see database.js's srt_inputs schema).
+function updateSrtModeFields() {
+  const mode = document.getElementById('srt-mode').value;
+  document.getElementById('srt-listen-port').style.display = mode === 'listener' ? 'block' : 'none';
+  document.getElementById('srt-remote-host').style.display = mode === 'caller' ? 'block' : 'none';
+  document.getElementById('srt-remote-port').style.display = mode === 'caller' ? 'block' : 'none';
+}
+
+async function saveSrtInput() {
+  const streamName = document.getElementById('srt-stream-name').value.trim();
+  const streamId = document.getElementById('srt-stream-id').value.trim();
+  const mode = document.getElementById('srt-mode').value;
+  const listenPort = parseInt(document.getElementById('srt-listen-port').value, 10);
+  const remoteHost = document.getElementById('srt-remote-host').value.trim();
+  const remotePort = parseInt(document.getElementById('srt-remote-port').value, 10);
+  const videoCodec = document.getElementById('srt-video-codec').value;
+  const latencyMs = parseInt(document.getElementById('srt-latency-ms').value, 10) || 200;
+  const passphrase = document.getElementById('srt-passphrase').value; // '' = "no change" when editing
+  const pbkeylen = parseInt(document.getElementById('srt-pbkeylen').value, 10);
+  const srtStreamId = document.getElementById('srt-streamid').value.trim(); // '' = "no change" when editing
+  const enabled = document.getElementById('srt-enabled').checked;
+  if (!streamName) { alert('El nombre es obligatorio'); return; }
+  const body = { streamName, mode, videoCodec, latencyMs };
+  if (mode === 'listener') body.listenPort = listenPort;
+  else { body.remoteHost = remoteHost; body.remotePort = remotePort; }
+  if (passphrase) { body.passphrase = passphrase; body.pbkeylen = pbkeylen; }
+  if (srtStreamId) body.srtStreamId = srtStreamId;
+
+  let res;
+  if (editingSrtInputId) {
+    res = await apiCall('PUT', `/api/srt-inputs/${editingSrtInputId}`, body);
+  } else {
+    if (streamId) body.streamId = streamId;
+    body.enabled = enabled;
+    res = await apiCall('POST', '/api/srt-inputs', body);
+  }
+  if (res.ok) {
+    hideSrtInputForm();
+    loadSrtInputs();
+  } else {
+    const err = await res.json().catch(() => ({}));
+    alert(err.error || 'Error al guardar la entrada SRT');
+  }
+}
+
+async function loadSrtInputs() {
+  const res = await apiCall('GET', '/api/srt-inputs');
+  if (!res.ok) return;
+  lastSrtInputs = await res.json();
+  renderSrtInputs(lastSrtInputs);
+}
+
+function renderSrtInputs(inputs) {
+  const list = document.getElementById('srt-inputs-list');
+  if (!list) return;
+  if (!inputs.length) {
+    list.innerHTML = '<div style="color:var(--color-text-muted); font-size:var(--text-base); padding:var(--space-xs) 0;">No hay entradas SRT configuradas</div>';
+    return;
+  }
+  list.innerHTML = inputs.map((i) => {
+    const connected = i.status?.connected;
+    const running = i.status?.running;
+    const statusLabel = !i.enabled ? 'Detenido' : (connected ? 'Conectado' : (running ? 'Esperando conexi\u00f3n...' : 'Iniciando...'));
+    const statusColor = !i.enabled ? 'var(--color-text-muted)' : (connected ? 'var(--color-success)' : 'var(--color-warning)');
+    const target = i.mode === 'listener' ? (i.srtUrl || `puerto ${i.listen_port}`) : `${i.remote_host}:${i.remote_port}`;
+    const lockIcon = i.hasPassphrase ? ' \ud83d\udd12' : '';
+    const streamIdIcon = i.hasSrtStreamId ? ' \ud83c\udd94' : '';
+    return `
+    <div style="padding:var(--space-sm); border-bottom:1px solid var(--color-border); display:flex; align-items:center; gap:var(--space-md); flex-wrap:wrap;">
+      <span style="flex:1; font-weight:var(--font-weight-bold); min-width:140px; overflow-wrap:anywhere;" title="ID: ${i.stream_id}${i.hasSrtStreamId ? ' \u00b7 Stream ID configurado' : ''}">${i.stream_name}${lockIcon}${streamIdIcon}</span>
+      <span style="font-size:var(--text-sm); color:${statusColor}; white-space:nowrap;">\u25cf ${statusLabel}</span>
+      <span style="font-size:var(--text-sm); color:var(--color-text-muted); overflow-wrap:anywhere;">${i.mode === 'listener' ? '\ud83d\udce5' : '\ud83d\udce4'} ${target} \u00b7 ${i.video_codec.toUpperCase()}</span>
+      <button type="button" class="btn-srt-mix ${i.program_audio_mix_enabled ? 'active' : ''}" onclick="toggleSrtInputMix(${i.id}, ${!i.program_audio_mix_enabled})"
+        style="font-size:var(--text-sm); padding:var(--space-xs) var(--space-md);"
+        title="Mezclar el PGM de los comentaristas con el audio ambiente de esta entrada">${i.program_audio_mix_enabled ? '\ud83c\udf9a Mezclando PGM' : '\ud83c\udf9a Mezclar PGM'}</button>
+      <button type="button" onclick="toggleSrtInputEnabled(${i.id}, ${!i.enabled})"
+        style="font-size:var(--text-sm); padding:var(--space-xs) var(--space-md);">${i.enabled ? '\u25a0 Detener' : '\u25b6 Iniciar'}</button>
+      <button type="button" onclick="editSrtInput(${i.id})"
+        style="font-size:var(--text-sm); padding:var(--space-xs) var(--space-md); background:var(--color-surface-raised); color:var(--color-text);">Editar</button>
+      ${i.mode === 'listener' ? `
+      <button type="button" onclick="copySrtInputUrl('${i.srtUrl || ''}', this)"
+        style="font-size:var(--text-sm); padding:var(--space-xs) var(--space-md); background:var(--color-surface-raised); color:var(--color-info);"
+        title="Copiar la URL SRT para pas\u00e1rsela al encoder remoto">Copiar URL</button>` : ''}
+      <button type="button" onclick="deleteSrtInput(${i.id}, '${i.stream_name.replace(/'/g, "\\'")}')"
+        style="font-size:var(--text-sm); padding:var(--space-xs) var(--space-md); background:var(--color-danger-subtle); color:var(--color-danger-hover);">Eliminar</button>
+    </div>`;
+  }).join('');
+}
+
+async function toggleSrtInputEnabled(id, enabled) {
+  const res = await apiCall('POST', `/api/srt-inputs/${id}/${enabled ? 'start' : 'stop'}`);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    alert(err.error || 'No se pudo cambiar el estado de la entrada SRT');
+  }
+  loadSrtInputs();
+}
+
+async function toggleSrtInputMix(id, enabled) {
+  const res = await apiCall('POST', `/api/srt-inputs/${id}/program-audio-mix`, { enabled });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    alert(err.error || 'No se pudo cambiar la mezcla de audio de programa');
+  }
+  loadSrtInputs();
+}
+
+async function copySrtInputUrl(url, btn) {
+  if (!url) return;
+  await navigator.clipboard.writeText(url);
+  const original = btn.textContent;
+  btn.textContent = '\u2713 Copiado';
+  setTimeout(() => { btn.textContent = original; }, 2000);
+}
+
+async function deleteSrtInput(id, name) {
+  if (!confirm(`\u00bfEliminar la entrada SRT "${name}"? Esto detiene el stream si est\u00e1 activo.`)) return;
+  await apiCall('DELETE', `/api/srt-inputs/${id}`);
+  loadSrtInputs();
+}
+
+// ── SRT program EGRESS outputs (admin/superadmin only, see
+// backend/src/services/srt-output-manager.js) -- same "single form reused
+// for add/edit" pattern as SRT inputs above, except the source is an
+// EXISTING stream (a <select>, see populateSrtOutputSourceSelect) instead of
+// a free-typed/auto-generated streamId, and there's no video-codec picker
+// (the real codec is detected from the source stream's video Producer when
+// the output actually starts, see srt-output-manager.js). ──
+let editingSrtOutputId = null;
+let lastSrtOutputs = [];
+
+// Populates the "Stream origen" <select> from whatever streams are
+// currently live (lastStreams, kept fresh by renderStreamList/handleMessage)
+// -- an output's source must reference a stream that actually exists right
+// now (see validSourceStreamId in index.js), so there's nothing to type
+// here, unlike srt-inputs' optional custom streamId field.
+function populateSrtOutputSourceSelect(selectedStreamId) {
+  const sel = document.getElementById('srt-output-source-stream');
+  if (!sel) return;
+  const options = lastStreams.map((s) =>
+    `<option value="${s.streamId}">${s.streamName || s.streamId}</option>`);
+  sel.innerHTML = options.length
+    ? options.join('')
+    : '<option value="">No hay streams activos</option>';
+  if (selectedStreamId) sel.value = selectedStreamId;
+}
+
+function showAddSrtOutput() {
+  editingSrtOutputId = null;
+  document.getElementById('srt-output-form-title').textContent = 'Nueva salida SRT';
+  document.getElementById('srt-output-form-submit-btn').textContent = 'Crear';
+  document.getElementById('add-srt-output-form').style.display = 'block';
+  document.getElementById('srt-output-name').value = '';
+  populateSrtOutputSourceSelect();
+  document.getElementById('srt-output-mode').value = 'listener';
+  document.getElementById('srt-output-listen-port').value = '';
+  document.getElementById('srt-output-remote-host').value = '';
+  document.getElementById('srt-output-remote-port').value = '';
+  document.getElementById('srt-output-latency-ms').value = '200';
+  document.getElementById('srt-output-passphrase').value = '';
+  document.getElementById('srt-output-passphrase').placeholder = 'Passphrase AES (opcional, 10-79 caracteres)';
+  document.getElementById('srt-output-pbkeylen').value = '16';
+  document.getElementById('srt-output-enabled').checked = true;
+  document.getElementById('srt-output-enabled').closest('label').style.display = 'inline-flex';
+  updateSrtOutputModeFields();
+}
+
+// Pre-fills the SAME form (see showAddSrtOutput) with an existing row's
+// values and switches it into "edit" mode (see saveSrtOutput).
+function editSrtOutput(id) {
+  const row = lastSrtOutputs.find((o) => o.id === id);
+  if (!row) return;
+  editingSrtOutputId = id;
+  document.getElementById('srt-output-form-title').textContent = `Editar: ${row.output_name}`;
+  document.getElementById('srt-output-form-submit-btn').textContent = 'Guardar cambios';
+  document.getElementById('add-srt-output-form').style.display = 'block';
+  document.getElementById('srt-output-name').value = row.output_name;
+  populateSrtOutputSourceSelect(row.source_stream_id);
+  document.getElementById('srt-output-mode').value = row.mode;
+  document.getElementById('srt-output-listen-port').value = row.listen_port || '';
+  document.getElementById('srt-output-remote-host').value = row.remote_host || '';
+  document.getElementById('srt-output-remote-port').value = row.remote_port || '';
+  document.getElementById('srt-output-latency-ms').value = row.latency_ms;
+  // Same "never send the real passphrase to the browser" principle as
+  // editSrtInput -- see index.js's withSrtOutputStatus.
+  document.getElementById('srt-output-passphrase').value = '';
+  document.getElementById('srt-output-passphrase').placeholder = row.hasPassphrase
+    ? 'Cifrado activo \u2014 dejar vac\u00edo para no cambiarlo'
+    : 'Passphrase AES (opcional, 10-79 caracteres)';
+  document.getElementById('srt-output-pbkeylen').value = String(row.pbkeylen || 16);
+  // enabled/disabled is controlled by the dedicated Iniciar/Detener button
+  // in the list below, not by this form (the PUT route doesn't accept it).
+  document.getElementById('srt-output-enabled').closest('label').style.display = 'none';
+  updateSrtOutputModeFields();
+}
+
+function hideSrtOutputForm() {
+  document.getElementById('add-srt-output-form').style.display = 'none';
+  editingSrtOutputId = null;
+}
+
+// Shows the listen-port field for 'listener' mode, or the remote host/port
+// fields for 'caller' mode -- mirror of updateSrtModeFields above.
+function updateSrtOutputModeFields() {
+  const mode = document.getElementById('srt-output-mode').value;
+  document.getElementById('srt-output-listen-port').style.display = mode === 'listener' ? 'block' : 'none';
+  document.getElementById('srt-output-remote-host').style.display = mode === 'caller' ? 'block' : 'none';
+  document.getElementById('srt-output-remote-port').style.display = mode === 'caller' ? 'block' : 'none';
+}
+
+async function saveSrtOutput() {
+  const outputName = document.getElementById('srt-output-name').value.trim();
+  const sourceStreamId = document.getElementById('srt-output-source-stream').value;
+  const mode = document.getElementById('srt-output-mode').value;
+  const listenPort = parseInt(document.getElementById('srt-output-listen-port').value, 10);
+  const remoteHost = document.getElementById('srt-output-remote-host').value.trim();
+  const remotePort = parseInt(document.getElementById('srt-output-remote-port').value, 10);
+  const latencyMs = parseInt(document.getElementById('srt-output-latency-ms').value, 10) || 200;
+  const passphrase = document.getElementById('srt-output-passphrase').value; // '' = "no change" when editing
+  const pbkeylen = parseInt(document.getElementById('srt-output-pbkeylen').value, 10);
+  const enabled = document.getElementById('srt-output-enabled').checked;
+  if (!outputName) { alert('El nombre es obligatorio'); return; }
+  if (!sourceStreamId) { alert('Eleg\u00ed un stream origen'); return; }
+  const body = { outputName, sourceStreamId, mode, latencyMs };
+  if (mode === 'listener') body.listenPort = listenPort;
+  else { body.remoteHost = remoteHost; body.remotePort = remotePort; }
+  if (passphrase) { body.passphrase = passphrase; body.pbkeylen = pbkeylen; }
+
+  let res;
+  if (editingSrtOutputId) {
+    res = await apiCall('PUT', `/api/srt-outputs/${editingSrtOutputId}`, body);
+  } else {
+    body.enabled = enabled;
+    res = await apiCall('POST', '/api/srt-outputs', body);
+  }
+  if (res.ok) {
+    hideSrtOutputForm();
+    loadSrtOutputs();
+  } else {
+    const err = await res.json().catch(() => ({}));
+    alert(err.error || 'Error al guardar la salida SRT');
+  }
+}
+
+async function loadSrtOutputs() {
+  const res = await apiCall('GET', '/api/srt-outputs');
+  if (!res.ok) return;
+  lastSrtOutputs = await res.json();
+  renderSrtOutputs(lastSrtOutputs);
+}
+
+function renderSrtOutputs(outputs) {
+  const list = document.getElementById('srt-outputs-list');
+  if (!list) return;
+  if (!outputs.length) {
+    list.innerHTML = '<div style="color:var(--color-text-muted); font-size:var(--text-base); padding:var(--space-xs) 0;">No hay salidas SRT configuradas</div>';
+    return;
+  }
+  list.innerHTML = outputs.map((o) => {
+    const running = o.status?.running;
+    const statusLabel = !o.enabled ? 'Detenido' : (running ? 'Enviando' : 'Iniciando...');
+    const statusColor = !o.enabled ? 'var(--color-text-muted)' : (running ? 'var(--color-success)' : 'var(--color-warning)');
+    const target = o.mode === 'listener' ? (o.srtUrl || `puerto ${o.listen_port}`) : `${o.remote_host}:${o.remote_port}`;
+    const lockIcon = o.hasPassphrase ? ' \ud83d\udd12' : '';
+    // Looked up from the live streams list (not stored on the row itself) so
+    // the label always reflects the source's CURRENT display name.
+    const sourceLabel = lastStreams.find((s) => s.streamId === o.source_stream_id)?.streamName || o.source_stream_id;
+    return `
+    <div style="padding:var(--space-sm); border-bottom:1px solid var(--color-border); display:flex; align-items:center; gap:var(--space-md); flex-wrap:wrap;">
+      <span style="flex:1; font-weight:var(--font-weight-bold); min-width:140px; overflow-wrap:anywhere;" title="Origen: ${o.source_stream_id}">${o.output_name}${lockIcon}</span>
+      <span style="font-size:var(--text-sm); color:var(--color-text-muted); overflow-wrap:anywhere;">\u2190 ${sourceLabel}</span>
+      <span style="font-size:var(--text-sm); color:${statusColor}; white-space:nowrap;">\u25cf ${statusLabel}</span>
+      <span style="font-size:var(--text-sm); color:var(--color-text-muted); overflow-wrap:anywhere;">${o.mode === 'listener' ? '\ud83d\udce5' : '\ud83d\udce4'} ${target}</span>
+      <button type="button" onclick="toggleSrtOutputEnabled(${o.id}, ${!o.enabled})"
+        style="font-size:var(--text-sm); padding:var(--space-xs) var(--space-md);">${o.enabled ? '\u25a0 Detener' : '\u25b6 Iniciar'}</button>
+      <button type="button" onclick="editSrtOutput(${o.id})"
+        style="font-size:var(--text-sm); padding:var(--space-xs) var(--space-md); background:var(--color-surface-raised); color:var(--color-text);">Editar</button>
+      ${o.mode === 'listener' ? `
+      <button type="button" onclick="copySrtOutputUrl('${o.srtUrl || ''}', this)"
+        style="font-size:var(--text-sm); padding:var(--space-xs) var(--space-md); background:var(--color-surface-raised); color:var(--color-info);"
+        title="Copiar la URL SRT para pas\u00e1rsela al decoder remoto">Copiar URL</button>` : ''}
+      <button type="button" onclick="deleteSrtOutput(${o.id}, '${o.output_name.replace(/'/g, "\\'")}')"
+        style="font-size:var(--text-sm); padding:var(--space-xs) var(--space-md); background:var(--color-danger-subtle); color:var(--color-danger-hover);">Eliminar</button>
+    </div>`;
+  }).join('');
+}
+
+async function toggleSrtOutputEnabled(id, enabled) {
+  const res = await apiCall('POST', `/api/srt-outputs/${id}/${enabled ? 'start' : 'stop'}`);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    alert(err.error || 'No se pudo cambiar el estado de la salida SRT');
+  }
+  loadSrtOutputs();
+}
+
+async function copySrtOutputUrl(url, btn) {
+  if (!url) return;
+  await navigator.clipboard.writeText(url);
+  const original = btn.textContent;
+  btn.textContent = '\u2713 Copiado';
+  setTimeout(() => { btn.textContent = original; }, 2000);
+}
+
+async function deleteSrtOutput(id, name) {
+  if (!confirm(`\u00bfEliminar la salida SRT "${name}"? Esto detiene el env\u00edo si est\u00e1 activo.`)) return;
+  await apiCall('DELETE', `/api/srt-outputs/${id}`);
+  loadSrtOutputs();
 }
 
 // ── Latency measurement: glass-to-glass estimation ──

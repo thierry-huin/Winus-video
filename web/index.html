@@ -131,6 +131,19 @@
     #add-user-form input { max-width: calc(100% - var(--space-sm)); }
     #user-list > div { flex-wrap: wrap; }
     #user-list > div > span { min-width: 140px; overflow-wrap: anywhere; }
+    #srt-inputs-panel > div:first-child { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: var(--space-sm); margin-bottom: var(--space-lg); }
+    #srt-inputs-panel > div:first-child h2 { margin: 0 auto 0 0; }
+    #add-srt-input-form { background: var(--color-bg); padding: var(--space-lg); border-radius: var(--radius-md); margin-bottom: var(--space-lg); }
+    #add-srt-input-form input, #add-srt-input-form select, #add-srt-input-form button { margin: var(--space-xs); }
+    #add-srt-input-form input, #add-srt-input-form select { max-width: calc(100% - var(--space-sm)); }
+    #srt-inputs-list > div { flex-wrap: wrap; }
+    #srt-outputs-panel > div:first-child { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: var(--space-sm); margin-bottom: var(--space-lg); }
+    #srt-outputs-panel > div:first-child h2 { margin: 0 auto 0 0; }
+    #add-srt-output-form { background: var(--color-bg); padding: var(--space-lg); border-radius: var(--radius-md); margin-bottom: var(--space-lg); }
+    #add-srt-output-form input, #add-srt-output-form select, #add-srt-output-form button { margin: var(--space-xs); }
+    #add-srt-output-form input, #add-srt-output-form select { max-width: calc(100% - var(--space-sm)); }
+    #srt-outputs-list > div { flex-wrap: wrap; }
+    .btn-srt-mix.active { background: var(--color-select-subtle); border-color: var(--color-select); color: var(--color-text); }
     #admin-stream-list > div { padding: var(--space-lg) 0 !important; }
     #admin-stream-list > div > div:first-child { flex-wrap: wrap; gap: var(--space-sm) !important; }
     #admin-stream-list > div > div:first-child > span:first-child { min-width: 160px; font-size: var(--text-md); overflow-wrap: anywhere; }
@@ -293,6 +306,95 @@
         <h2>Streams</h2>
         <div id="admin-stream-list"></div>
       </div>
+      <!-- SRT contribution inputs (see backend/src/services/srt-ingest-manager.js) --
+           admin/superadmin only, same visibility gating as #user-mgmt-panel (see
+           toggleAdmin()): a 'publisher' only ever sees the Streams panel above. -->
+      <div id="srt-inputs-panel">
+        <div style="display:flex;">
+          <h2>Entradas SRT</h2>
+          <button onclick="showAddSrtInput()">+ Agregar entrada</button>
+        </div>
+        <div id="add-srt-input-form" style="display:none;">
+          <h3 id="srt-form-title" style="width:100%; margin:0 var(--space-xs) var(--space-sm);">Nueva entrada SRT</h3>
+          <input name="srt-stream-name" autocomplete="off" aria-label="Nombre" id="srt-stream-name" placeholder="Nombre (ej. Cancha 1)">
+          <!-- Solo se puede elegir al CREAR -- ver nota en saveSrtInput()/
+               editSrtInput() en viewer.js sobre por qué streamId es inmutable
+               después (links de invitado/HLS ya generados quedarían huérfanos). -->
+          <input name="srt-stream-id" autocomplete="off" spellcheck="false" aria-label="ID personalizado" id="srt-stream-id" placeholder="ID personalizado (opcional, ej. cancha-1)">
+          <select aria-label="Modo" id="srt-mode" onchange="updateSrtModeFields()">
+            <option value="listener">Listener (el encoder se conecta a este servidor)</option>
+            <option value="caller">Caller (este servidor se conecta al encoder)</option>
+          </select>
+          <input name="srt-listen-port" autocomplete="off" aria-label="Puerto de escucha" id="srt-listen-port" type="number" placeholder="Puerto de escucha (ej. 10501)">
+          <input name="srt-remote-host" autocomplete="off" aria-label="Host remoto" id="srt-remote-host" placeholder="Host remoto" style="display:none;">
+          <input name="srt-remote-port" autocomplete="off" aria-label="Puerto remoto" id="srt-remote-port" type="number" placeholder="Puerto remoto" style="display:none;">
+          <select aria-label="Códec de video" id="srt-video-codec">
+            <option value="h264">H.264</option>
+            <option value="h265">H.265 (HEVC)</option>
+          </select>
+          <input name="srt-latency-ms" autocomplete="off" aria-label="Latencia SRT (ms)" id="srt-latency-ms" type="number" placeholder="Latencia SRT en ms (200)">
+          <!-- Cifrado AES opcional. autocomplete="new-password" evita que el
+               navegador ofrezca/autorrellene una contraseña guardada acá. -->
+          <input name="srt-passphrase" autocomplete="new-password" aria-label="Passphrase SRT (AES)" id="srt-passphrase" type="password" placeholder="Passphrase AES (opcional, 10-79 caracteres)">
+          <select aria-label="Longitud de clave AES" id="srt-pbkeylen">
+            <option value="16">AES-128 (por defecto)</option>
+            <option value="24">AES-192</option>
+            <option value="32">AES-256</option>
+          </select>
+          <!-- Stream ID opcional (independiente del cifrado AES arriba) -- algunos
+               encoders/servicios de distribucion lo exigen para control de acceso,
+               ej. "#!::m=publish,r=SX02,u=Publish02,s=pass02". Mismo contrato que
+               passphrase: nunca se reenvia al navegador, dejar vacio al editar
+               significa "no cambiar" (ver saveSrtInput()/editSrtInput() en viewer.js). -->
+          <input name="srt-streamid" autocomplete="off" spellcheck="false" aria-label="Stream ID SRT" id="srt-streamid" placeholder="Stream ID (opcional, ej. #!::m=publish,r=SX02,u=Publish02,s=pass02)" style="width:100%;">
+          <label style="display:inline-flex; align-items:center; gap:var(--space-xs); margin:var(--space-xs);">
+            <input type="checkbox" id="srt-enabled" checked> Iniciar ahora
+          </label>
+          <button id="srt-form-submit-btn" onclick="saveSrtInput()">Crear</button>
+          <button onclick="hideSrtInputForm()">Cancelar</button>
+        </div>
+        <div id="srt-inputs-list"></div>
+      </div>
+      <!-- SRT program EGRESS outputs (see backend/src/services/srt-output-manager.js) --
+           re-sends an EXISTING stream's current video + (already mixed, if program
+           audio mixing is on for it) audio out to an external SRT decoder. Same
+           admin/superadmin-only visibility as #srt-inputs-panel above. -->
+      <div id="srt-outputs-panel">
+        <div style="display:flex;">
+          <h2>Salidas SRT</h2>
+          <button onclick="showAddSrtOutput()">+ Agregar salida</button>
+        </div>
+        <div id="add-srt-output-form" style="display:none;">
+          <h3 id="srt-output-form-title" style="width:100%; margin:0 var(--space-xs) var(--space-sm);">Nueva salida SRT</h3>
+          <input name="srt-output-name" autocomplete="off" aria-label="Nombre" id="srt-output-name" placeholder="Nombre (ej. Decoder sala de control)">
+          <!-- A diferencia de srt-inputs (que genera un streamId nuevo), una
+               salida apunta a un stream YA EXISTENTE -- ver validSourceStreamId
+               en index.js. Poblado dinámicamente desde los streams activos,
+               ver populateSrtOutputSourceSelect() en viewer.js. -->
+          <select aria-label="Stream origen" id="srt-output-source-stream"></select>
+          <select aria-label="Modo" id="srt-output-mode" onchange="updateSrtOutputModeFields()">
+            <option value="listener">Listener (el decoder se conecta a este servidor)</option>
+            <option value="caller">Caller (este servidor se conecta al decoder)</option>
+          </select>
+          <input name="srt-output-listen-port" autocomplete="off" aria-label="Puerto de escucha" id="srt-output-listen-port" type="number" placeholder="Puerto de escucha (ej. 10501)">
+          <input name="srt-output-remote-host" autocomplete="off" aria-label="Host remoto" id="srt-output-remote-host" placeholder="Host remoto" style="display:none;">
+          <input name="srt-output-remote-port" autocomplete="off" aria-label="Puerto remoto" id="srt-output-remote-port" type="number" placeholder="Puerto remoto" style="display:none;">
+          <input name="srt-output-latency-ms" autocomplete="off" aria-label="Latencia SRT (ms)" id="srt-output-latency-ms" type="number" placeholder="Latencia SRT en ms (200)">
+          <!-- Cifrado AES opcional, mismo patrón que srt-inputs. -->
+          <input name="srt-output-passphrase" autocomplete="new-password" aria-label="Passphrase SRT (AES)" id="srt-output-passphrase" type="password" placeholder="Passphrase AES (opcional, 10-79 caracteres)">
+          <select aria-label="Longitud de clave AES" id="srt-output-pbkeylen">
+            <option value="16">AES-128 (por defecto)</option>
+            <option value="24">AES-192</option>
+            <option value="32">AES-256</option>
+          </select>
+          <label style="display:inline-flex; align-items:center; gap:var(--space-xs); margin:var(--space-xs);">
+            <input type="checkbox" id="srt-output-enabled" checked> Iniciar ahora
+          </label>
+          <button id="srt-output-form-submit-btn" onclick="saveSrtOutput()">Crear</button>
+          <button onclick="hideSrtOutputForm()">Cancelar</button>
+        </div>
+        <div id="srt-outputs-list"></div>
+      </div>
       <div id="user-mgmt-panel">
         <div style="display:flex;">
           <h2>User Management</h2>
@@ -318,6 +420,6 @@
   </div><!-- /main-screen -->
 
   <script src="mediasoup-client.min.js?v=45"></script>
-  <script src="viewer.js?v=45"></script>
+  <script src="viewer.js?v=46"></script>
 </body>
 </html>

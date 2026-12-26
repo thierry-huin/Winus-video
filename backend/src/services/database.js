@@ -105,7 +105,7 @@ ensureColumn('qc_sessions', 'exec_summary', 'TEXT');
 ensureColumn('qc_sessions', 'recommendations', 'TEXT');
 
 // Audit log ("quién cambió qué"): QC user management + session deletions --
-// the higher-risk administrative actions, not every routine incident edit
+// la higher-risk administrative actions, not every routine incident edit
 // (those already carry their own author/timestamp fields).
 db.exec(`
   CREATE TABLE IF NOT EXISTS audit_log (
@@ -115,6 +115,74 @@ db.exec(`
     target_type TEXT,
     target_id TEXT,
     details TEXT,
+    created_at TEXT DEFAULT (datetime('now'))
+  );
+`);
+
+// SRT contribution inputs (see services/srt-ingest-manager.js): each row is
+// one configured external SRT source, received server-side (listener or
+// caller mode) and re-published into mediasoup exactly like a desktop
+// Publisher stream. 'listen_port' is used/required in listener mode;
+// 'remote_host'/'remote_port' in caller mode (the other pair stays NULL).
+db.exec(`
+  CREATE TABLE IF NOT EXISTS srt_inputs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    stream_id TEXT UNIQUE NOT NULL,
+    stream_name TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'listener',
+    listen_port INTEGER,
+    remote_host TEXT,
+    remote_port INTEGER,
+    video_codec TEXT NOT NULL DEFAULT 'h264',
+    latency_ms INTEGER NOT NULL DEFAULT 200,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    program_audio_mix_enabled INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT DEFAULT (datetime('now'))
+  );
+`);
+
+// SRT encryption (see services/srt-ingest-manager.js's _srtUri): optional
+// passphrase + AES key length, added after srt_inputs already shipped --
+// ensureColumn (MUST run after the CREATE TABLE above, not before) rather
+// than baked into it directly, so existing deployments pick these up
+// without a destructive migration.
+ensureColumn('srt_inputs', 'passphrase', 'TEXT');
+ensureColumn('srt_inputs', 'pbkeylen', 'INTEGER');
+
+// SRT Stream ID (see services/srt-ingest-manager.js's _spawnGst): an
+// OPTIONAL, separate access-control string some encoders/distribution
+// services require in 'caller' mode (e.g. Haivision-style
+// '#!::m=publish,r=SX02,u=Publish02,s=pass02' -- note this can embed a
+// password of its own, hence the same 'never round-tripped to the
+// browser' treatment as passphrase below, not just a plain column).
+// Independent of AES passphrase -- either, both, or neither may be set.
+ensureColumn('srt_inputs', 'srt_streamid', 'TEXT');
+
+// SRT program outputs (see services/srt-output-manager.js): each row re-sends
+// an EXISTING stream's current video + (already mixed, if program audio
+// mixing is on -- see program-audio-mixer.js) audio Producers out to an
+// external SRT decoder, in listener or caller mode (same two modes as
+// srt_inputs, same meaning). 'source_stream_id' is NOT unique: more than one
+// output can point at the same stream (e.g. two different decoders). No
+// video_codec column -- the output passthrough's codec is read directly off
+// the actual video Producer at start time (see srt-output-manager.js), never
+// a manual choice like srt_inputs has to be (there, GStreamer can't
+// autodetect what an inbound encoder will send; here, the Producer's
+// rtpParameters already say exactly what it is).
+db.exec(`
+  CREATE TABLE IF NOT EXISTS srt_outputs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    output_id TEXT UNIQUE NOT NULL,
+    output_name TEXT NOT NULL,
+    source_stream_id TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'listener',
+    listen_port INTEGER,
+    remote_host TEXT,
+    remote_port INTEGER,
+    latency_ms INTEGER NOT NULL DEFAULT 200,
+    passphrase TEXT,
+    pbkeylen INTEGER,
+    enabled INTEGER NOT NULL DEFAULT 0,
     created_at TEXT DEFAULT (datetime('now'))
   );
 `);
@@ -491,6 +559,167 @@ function getAuditLog({ limit } = {}) {
   return db.prepare('SELECT * FROM audit_log ORDER BY id DESC LIMIT ?').all(cap);
 }
 
+// ── SRT inputs (see services/srt-ingest-manager.js) ──
+
+function getSrtInputs() {
+  return db.prepare('SELECT * FROM srt_inputs ORDER BY id').all();
+}
+
+function getSrtInputById(id) {
+  return db.prepare('SELECT * FROM srt_inputs WHERE id = ?').get(id);
+}
+
+function getEnabledSrtInputs() {
+  return db.prepare('SELECT * FROM srt_inputs WHERE enabled = 1').all();
+}
+
+function createSrtInput({
+  streamId, streamName, mode, listenPort, remoteHost, remotePort,
+  videoCodec, latencyMs, enabled, passphrase, pbkeylen, srtStreamId,
+}) {
+  const info = db.prepare(
+    `INSERT INTO srt_inputs
+       (stream_id, stream_name, mode, listen_port, remote_host, remote_port,
+        video_codec, latency_ms, enabled, passphrase, pbkeylen, srt_streamid)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    streamId, streamName, mode, listenPort || null, remoteHost || null, remotePort || null,
+    videoCodec || 'h264', latencyMs || 200, enabled ? 1 : 0,
+    passphrase || null, passphrase ? (pbkeylen || 16) : null,
+    srtStreamId || null
+  );
+  return getSrtInputById(info.lastInsertRowid);
+}
+
+// `passphrase`/`srtStreamId`: an explicit empty string ('') means "clear it"
+// (the UI's 'Quitar cifrado' action, mirrored for the Stream ID field);
+// `undefined`/omitted means "leave unchanged" (the UI never pre-fills the
+// real value, see index.js's withSrtStatus masking, so there's nothing
+// meaningful to resubmit on every save unless the admin is deliberately
+// setting a new one).
+function updateSrtInput(id, {
+  streamName, mode, listenPort, remoteHost, remotePort, videoCodec, latencyMs,
+  passphrase, pbkeylen, srtStreamId,
+}) {
+  const row = getSrtInputById(id);
+  if (!row) return null;
+  const nextPassphrase = passphrase === undefined ? row.passphrase : (passphrase || null);
+  const nextPbkeylen = passphrase === undefined ? row.pbkeylen : (passphrase ? (pbkeylen || 16) : null);
+  const nextSrtStreamId = srtStreamId === undefined ? row.srt_streamid : (srtStreamId || null);
+  db.prepare(
+    `UPDATE srt_inputs SET stream_name = ?, mode = ?, listen_port = ?, remote_host = ?,
+       remote_port = ?, video_codec = ?, latency_ms = ?, passphrase = ?, pbkeylen = ?,
+       srt_streamid = ? WHERE id = ?`
+  ).run(
+    streamName ?? row.stream_name,
+    mode ?? row.mode,
+    listenPort !== undefined ? listenPort : row.listen_port,
+    remoteHost !== undefined ? remoteHost : row.remote_host,
+    remotePort !== undefined ? remotePort : row.remote_port,
+    videoCodec ?? row.video_codec,
+    latencyMs ?? row.latency_ms,
+    nextPassphrase,
+    nextPbkeylen,
+    nextSrtStreamId,
+    id
+  );
+  return getSrtInputById(id);
+}
+
+function setSrtInputEnabled(id, enabled) {
+  const row = getSrtInputById(id);
+  if (!row) return null;
+  db.prepare('UPDATE srt_inputs SET enabled = ? WHERE id = ?').run(enabled ? 1 : 0, id);
+  return getSrtInputById(id);
+}
+
+function setSrtInputProgramAudioMix(id, enabled) {
+  const row = getSrtInputById(id);
+  if (!row) return null;
+  db.prepare('UPDATE srt_inputs SET program_audio_mix_enabled = ? WHERE id = ?').run(enabled ? 1 : 0, id);
+  return getSrtInputById(id);
+}
+
+function deleteSrtInput(id) {
+  const row = getSrtInputById(id);
+  if (!row) return null;
+  db.prepare('DELETE FROM srt_inputs WHERE id = ?').run(id);
+  return row;
+}
+
+// ── SRT program outputs (see services/srt-output-manager.js) ──
+
+function getSrtOutputs() {
+  return db.prepare('SELECT * FROM srt_outputs ORDER BY id').all();
+}
+
+function getSrtOutputById(id) {
+  return db.prepare('SELECT * FROM srt_outputs WHERE id = ?').get(id);
+}
+
+function getEnabledSrtOutputs() {
+  return db.prepare('SELECT * FROM srt_outputs WHERE enabled = 1').all();
+}
+
+function createSrtOutput({
+  outputId, outputName, sourceStreamId, mode, listenPort, remoteHost, remotePort,
+  latencyMs, enabled, passphrase, pbkeylen,
+}) {
+  const info = db.prepare(
+    `INSERT INTO srt_outputs
+       (output_id, output_name, source_stream_id, mode, listen_port, remote_host, remote_port,
+        latency_ms, enabled, passphrase, pbkeylen)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    outputId, outputName, sourceStreamId, mode, listenPort || null, remoteHost || null, remotePort || null,
+    latencyMs || 200, enabled ? 1 : 0,
+    passphrase || null, passphrase ? (pbkeylen || 16) : null
+  );
+  return getSrtOutputById(info.lastInsertRowid);
+}
+
+// Same "passphrase: '' clears it, undefined leaves it unchanged" contract as
+// updateSrtInput above (see its own comment for the rationale).
+function updateSrtOutput(id, {
+  outputName, sourceStreamId, mode, listenPort, remoteHost, remotePort, latencyMs,
+  passphrase, pbkeylen,
+}) {
+  const row = getSrtOutputById(id);
+  if (!row) return null;
+  const nextPassphrase = passphrase === undefined ? row.passphrase : (passphrase || null);
+  const nextPbkeylen = passphrase === undefined ? row.pbkeylen : (passphrase ? (pbkeylen || 16) : null);
+  db.prepare(
+    `UPDATE srt_outputs SET output_name = ?, source_stream_id = ?, mode = ?, listen_port = ?,
+       remote_host = ?, remote_port = ?, latency_ms = ?, passphrase = ?, pbkeylen = ? WHERE id = ?`
+  ).run(
+    outputName ?? row.output_name,
+    sourceStreamId ?? row.source_stream_id,
+    mode ?? row.mode,
+    listenPort !== undefined ? listenPort : row.listen_port,
+    remoteHost !== undefined ? remoteHost : row.remote_host,
+    remotePort !== undefined ? remotePort : row.remote_port,
+    latencyMs ?? row.latency_ms,
+    nextPassphrase,
+    nextPbkeylen,
+    id
+  );
+  return getSrtOutputById(id);
+}
+
+function setSrtOutputEnabled(id, enabled) {
+  const row = getSrtOutputById(id);
+  if (!row) return null;
+  db.prepare('UPDATE srt_outputs SET enabled = ? WHERE id = ?').run(enabled ? 1 : 0, id);
+  return getSrtOutputById(id);
+}
+
+function deleteSrtOutput(id) {
+  const row = getSrtOutputById(id);
+  if (!row) return null;
+  db.prepare('DELETE FROM srt_outputs WHERE id = ?').run(id);
+  return row;
+}
+
 module.exports = {
   authenticate,
   getUsers,
@@ -525,4 +754,19 @@ module.exports = {
   setIncidentClip,
   logAudit,
   getAuditLog,
+  getSrtInputs,
+  getSrtInputById,
+  getEnabledSrtInputs,
+  createSrtInput,
+  updateSrtInput,
+  setSrtInputEnabled,
+  setSrtInputProgramAudioMix,
+  deleteSrtInput,
+  getSrtOutputs,
+  getSrtOutputById,
+  getEnabledSrtOutputs,
+  createSrtOutput,
+  updateSrtOutput,
+  setSrtOutputEnabled,
+  deleteSrtOutput,
 };
