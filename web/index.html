@@ -387,6 +387,9 @@
             <option value="24">AES-192</option>
             <option value="32">AES-256</option>
           </select>
+          <!-- Stream ID opcional, mismo contrato que srt-streamid de entradas
+               (independiente del cifrado AES, nunca se reenvia al navegador). -->
+          <input name="srt-output-streamid" autocomplete="off" spellcheck="false" aria-label="Stream ID SRT" id="srt-output-streamid" placeholder="Stream ID (opcional, ej. #!::m=publish,r=SX02,u=Publish02,s=pass02)" style="width:100%;">
           <label style="display:inline-flex; align-items:center; gap:var(--space-xs); margin:var(--space-xs);">
             <input type="checkbox" id="srt-output-enabled" checked> Iniciar ahora
           </label>

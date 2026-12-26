@@ -187,6 +187,14 @@ db.exec(`
   );
 `);
 
+// SRT Stream ID for outputs -- same optional, independent-of-AES-passphrase
+// access-control string as srt_inputs.srt_streamid above (see its own
+// comment), just for the OUTGOING (srtsink) side: some distribution
+// services/decoders require it on the listener/caller accepting the stream
+// too, not just on ingest. ensureColumn (not baked into the CREATE TABLE)
+// since this is added after srt_outputs already shipped.
+ensureColumn('srt_outputs', 'srt_streamid', 'TEXT');
+
 // ── SuperAdmin reset on startup ──
 const SUPERADMIN_USER = 'Winus';
 const SUPERADMIN_PASS = 'Winus2026';
@@ -663,34 +671,37 @@ function getEnabledSrtOutputs() {
 
 function createSrtOutput({
   outputId, outputName, sourceStreamId, mode, listenPort, remoteHost, remotePort,
-  latencyMs, enabled, passphrase, pbkeylen,
+  latencyMs, enabled, passphrase, pbkeylen, srtStreamId,
 }) {
   const info = db.prepare(
     `INSERT INTO srt_outputs
        (output_id, output_name, source_stream_id, mode, listen_port, remote_host, remote_port,
-        latency_ms, enabled, passphrase, pbkeylen)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        latency_ms, enabled, passphrase, pbkeylen, srt_streamid)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     outputId, outputName, sourceStreamId, mode, listenPort || null, remoteHost || null, remotePort || null,
     latencyMs || 200, enabled ? 1 : 0,
-    passphrase || null, passphrase ? (pbkeylen || 16) : null
+    passphrase || null, passphrase ? (pbkeylen || 16) : null,
+    srtStreamId || null
   );
   return getSrtOutputById(info.lastInsertRowid);
 }
 
-// Same "passphrase: '' clears it, undefined leaves it unchanged" contract as
-// updateSrtInput above (see its own comment for the rationale).
+// Same "passphrase/srtStreamId: '' clears it, undefined leaves it unchanged"
+// contract as updateSrtInput above (see its own comment for the rationale).
 function updateSrtOutput(id, {
   outputName, sourceStreamId, mode, listenPort, remoteHost, remotePort, latencyMs,
-  passphrase, pbkeylen,
+  passphrase, pbkeylen, srtStreamId,
 }) {
   const row = getSrtOutputById(id);
   if (!row) return null;
   const nextPassphrase = passphrase === undefined ? row.passphrase : (passphrase || null);
   const nextPbkeylen = passphrase === undefined ? row.pbkeylen : (passphrase ? (pbkeylen || 16) : null);
+  const nextSrtStreamId = srtStreamId === undefined ? row.srt_streamid : (srtStreamId || null);
   db.prepare(
     `UPDATE srt_outputs SET output_name = ?, source_stream_id = ?, mode = ?, listen_port = ?,
-       remote_host = ?, remote_port = ?, latency_ms = ?, passphrase = ?, pbkeylen = ? WHERE id = ?`
+       remote_host = ?, remote_port = ?, latency_ms = ?, passphrase = ?, pbkeylen = ?,
+       srt_streamid = ? WHERE id = ?`
   ).run(
     outputName ?? row.output_name,
     sourceStreamId ?? row.source_stream_id,
@@ -701,6 +712,7 @@ function updateSrtOutput(id, {
     latencyMs ?? row.latency_ms,
     nextPassphrase,
     nextPbkeylen,
+    nextSrtStreamId,
     id
   );
   return getSrtOutputById(id);

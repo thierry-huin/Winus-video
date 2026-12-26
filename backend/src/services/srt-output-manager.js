@@ -72,6 +72,15 @@ function _srtUriForLog(row) {
   return row.passphrase ? _srtUri(row).replace(row.passphrase, '***') : _srtUri(row);
 }
 
+// Mirrors srt-ingest-manager.js's own _srtStreamIdArgs -- same "separate
+// gst-launch element property, never folded into the URI query string"
+// rationale (see that function's own comment), just for srtsink instead of
+// srtsrc. Some SRT decoders/distribution services require a streamid on the
+// RECEIVING end too, not just on ingest.
+function _srtStreamIdArgs(row) {
+  return row.srt_streamid ? [`streamid=${row.srt_streamid}`] : [];
+}
+
 /**
  * Start (or restart, if already running) SRT output for `outputRow` (a row
  * from db.getSrtOutputs()/getSrtOutputById()). `router` is mediasoup's
@@ -134,6 +143,7 @@ async function startOutput(outputRow, router, videoProducer, audioProducer) {
     '-e', '-v',
     'mpegtsmux', 'name=mux',
     '!', 'srtsink', `uri=${_srtUri(outputRow)}`, `latency=${outputRow.latency_ms || 200}`,
+    ..._srtStreamIdArgs(outputRow),
     'udpsrc', `port=${videoPort}`, `caps=${rtpCapsFor('video', videoConsumer.rtpParameters)}`,
     '!', 'rtpjitterbuffer', '!', videoDepay, '!', videoParse, 'config-interval=-1',
     '!', 'mux.',
@@ -165,7 +175,8 @@ async function startOutput(outputRow, router, videoProducer, audioProducer) {
   await videoConsumer.resume();
   if (audioConsumer) await audioConsumer.resume();
 
-  console.log(`[SrtOutput] ${outputRow.output_id}: started (${outputRow.mode}) ${_srtUriForLog(outputRow)} ` +
+  console.log(`[SrtOutput] ${outputRow.output_id}: started (${outputRow.mode}) ${_srtUriForLog(outputRow)}` +
+    `${outputRow.srt_streamid ? ' streamid=***' : ''} ` +
     `<- video=${videoPort}${audioPort ? ` audio=${audioPort}` : ''} (${isHevc ? 'h265' : 'h264'})`);
 }
 

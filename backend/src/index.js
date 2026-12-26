@@ -524,13 +524,15 @@ async function main() {
   }
 
   // Same "never send the real passphrase to the browser" principle as
-  // withSrtStatus above.
+  // withSrtStatus above, now also covering srt_streamid (see its own comment
+  // in database.js -- this can embed a password of its own).
   function withSrtOutputStatus(row) {
-    const { passphrase, pbkeylen, ...rest } = row;
+    const { passphrase, pbkeylen, srt_streamid, ...rest } = row;
     return {
       ...rest,
       hasPassphrase: !!passphrase,
       pbkeylen: passphrase ? pbkeylen : null,
+      hasSrtStreamId: !!srt_streamid,
       status: { running: srtOutputManager.isRunning(row.output_id) },
       srtUrl: buildSrtOutputUrl(row),
     };
@@ -553,7 +555,7 @@ async function main() {
   app.post('/api/srt-outputs', srtAuth, async (req, res) => {
     const {
       outputName, sourceStreamId, mode, listenPort, remoteHost, remotePort, latencyMs, enabled,
-      passphrase, pbkeylen,
+      passphrase, pbkeylen, srtStreamId,
     } = req.body;
     if (!outputName) return res.status(400).json({ error: 'outputName required' });
     if (!sourceStreamId) return res.status(400).json({ error: 'sourceStreamId required' });
@@ -571,6 +573,7 @@ async function main() {
     }
     try {
       validatePassphrase(passphrase);
+      validateSrtStreamId(srtStreamId);
     } catch (err) {
       return res.status(400).json({ error: err.message });
     }
@@ -582,7 +585,7 @@ async function main() {
     try {
       row = db.createSrtOutput({
         outputId, outputName, sourceStreamId, mode, listenPort, remoteHost, remotePort, latencyMs, enabled,
-        passphrase, pbkeylen,
+        passphrase, pbkeylen, srtStreamId,
       });
     } catch (err) {
       console.error('[SrtOutput] Failed to create SRT output:', err);
@@ -600,7 +603,10 @@ async function main() {
 
   app.put('/api/srt-outputs/:id', srtAuth, async (req, res) => {
     const id = parseInt(req.params.id);
-    const { outputName, sourceStreamId, mode, listenPort, remoteHost, remotePort, latencyMs, passphrase, pbkeylen } = req.body;
+    const {
+      outputName, sourceStreamId, mode, listenPort, remoteHost, remotePort, latencyMs,
+      passphrase, pbkeylen, srtStreamId,
+    } = req.body;
     if (mode && !['listener', 'caller'].includes(mode)) return res.status(400).json({ error: 'Invalid mode' });
     if (sourceStreamId !== undefined && sourceStreamId !== null && !validSourceStreamId(sourceStreamId)) {
       return res.status(400).json({ error: `No existe ning\u00fan stream activo con id "${sourceStreamId}"` });
@@ -612,11 +618,13 @@ async function main() {
     }
     try {
       validatePassphrase(passphrase);
+      validateSrtStreamId(srtStreamId);
     } catch (err) {
       return res.status(400).json({ error: err.message });
     }
     const row = db.updateSrtOutput(id, {
-      outputName, sourceStreamId, mode, listenPort, remoteHost, remotePort, latencyMs, passphrase, pbkeylen,
+      outputName, sourceStreamId, mode, listenPort, remoteHost, remotePort, latencyMs,
+      passphrase, pbkeylen, srtStreamId,
     });
     if (!row) return res.status(404).json({ error: 'SRT output not found' });
     // Restart against the new config (including a changed sourceStreamId) if

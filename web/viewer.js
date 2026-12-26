@@ -2344,6 +2344,8 @@ function showAddSrtOutput() {
   document.getElementById('srt-output-passphrase').value = '';
   document.getElementById('srt-output-passphrase').placeholder = 'Passphrase AES (opcional, 10-79 caracteres)';
   document.getElementById('srt-output-pbkeylen').value = '16';
+  document.getElementById('srt-output-streamid').value = '';
+  document.getElementById('srt-output-streamid').placeholder = 'Stream ID (opcional, ej. #!::m=publish,r=SX02,u=Publish02,s=pass02)';
   document.getElementById('srt-output-enabled').checked = true;
   document.getElementById('srt-output-enabled').closest('label').style.display = 'inline-flex';
   updateSrtOutputModeFields();
@@ -2372,6 +2374,11 @@ function editSrtOutput(id) {
     ? 'Cifrado activo \u2014 dejar vac\u00edo para no cambiarlo'
     : 'Passphrase AES (opcional, 10-79 caracteres)';
   document.getElementById('srt-output-pbkeylen').value = String(row.pbkeylen || 16);
+  // Same "never pre-filled, blank = no change" contract as passphrase above.
+  document.getElementById('srt-output-streamid').value = '';
+  document.getElementById('srt-output-streamid').placeholder = row.hasSrtStreamId
+    ? 'Stream ID configurado \u2014 dejar vac\u00edo para no cambiarlo'
+    : 'Stream ID (opcional, ej. #!::m=publish,r=SX02,u=Publish02,s=pass02)';
   // enabled/disabled is controlled by the dedicated Iniciar/Detener button
   // in the list below, not by this form (the PUT route doesn't accept it).
   document.getElementById('srt-output-enabled').closest('label').style.display = 'none';
@@ -2402,6 +2409,7 @@ async function saveSrtOutput() {
   const latencyMs = parseInt(document.getElementById('srt-output-latency-ms').value, 10) || 200;
   const passphrase = document.getElementById('srt-output-passphrase').value; // '' = "no change" when editing
   const pbkeylen = parseInt(document.getElementById('srt-output-pbkeylen').value, 10);
+  const srtStreamId = document.getElementById('srt-output-streamid').value.trim(); // '' = "no change" when editing
   const enabled = document.getElementById('srt-output-enabled').checked;
   if (!outputName) { alert('El nombre es obligatorio'); return; }
   if (!sourceStreamId) { alert('Eleg\u00ed un stream origen'); return; }
@@ -2409,6 +2417,7 @@ async function saveSrtOutput() {
   if (mode === 'listener') body.listenPort = listenPort;
   else { body.remoteHost = remoteHost; body.remotePort = remotePort; }
   if (passphrase) { body.passphrase = passphrase; body.pbkeylen = pbkeylen; }
+  if (srtStreamId) body.srtStreamId = srtStreamId;
 
   let res;
   if (editingSrtOutputId) {
@@ -2446,12 +2455,13 @@ function renderSrtOutputs(outputs) {
     const statusColor = !o.enabled ? 'var(--color-text-muted)' : (running ? 'var(--color-success)' : 'var(--color-warning)');
     const target = o.mode === 'listener' ? (o.srtUrl || `puerto ${o.listen_port}`) : `${o.remote_host}:${o.remote_port}`;
     const lockIcon = o.hasPassphrase ? ' \ud83d\udd12' : '';
+    const streamIdIcon = o.hasSrtStreamId ? ' \ud83c\udd94' : '';
     // Looked up from the live streams list (not stored on the row itself) so
     // the label always reflects the source's CURRENT display name.
     const sourceLabel = lastStreams.find((s) => s.streamId === o.source_stream_id)?.streamName || o.source_stream_id;
     return `
     <div style="padding:var(--space-sm); border-bottom:1px solid var(--color-border); display:flex; align-items:center; gap:var(--space-md); flex-wrap:wrap;">
-      <span style="flex:1; font-weight:var(--font-weight-bold); min-width:140px; overflow-wrap:anywhere;" title="Origen: ${o.source_stream_id}">${o.output_name}${lockIcon}</span>
+      <span style="flex:1; font-weight:var(--font-weight-bold); min-width:140px; overflow-wrap:anywhere;" title="Origen: ${o.source_stream_id}${o.hasSrtStreamId ? ' \u00b7 Stream ID configurado' : ''}">${o.output_name}${lockIcon}${streamIdIcon}</span>
       <span style="font-size:var(--text-sm); color:var(--color-text-muted); overflow-wrap:anywhere;">\u2190 ${sourceLabel}</span>
       <span style="font-size:var(--text-sm); color:${statusColor}; white-space:nowrap;">\u25cf ${statusLabel}</span>
       <span style="font-size:var(--text-sm); color:var(--color-text-muted); overflow-wrap:anywhere;">${o.mode === 'listener' ? '\ud83d\udce5' : '\ud83d\udce4'} ${target}</span>
