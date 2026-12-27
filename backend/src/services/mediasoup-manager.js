@@ -1,9 +1,10 @@
 const mediasoup = require('mediasoup');
 const { EventEmitter } = require('events');
 const msConfig = require('../mediasoup-config');
-const ristRelay = require('./rist-relay');
 const hlsManager = require('./hls-manager');
 const clipRecorder = require('./clip-recorder');
+const programAudioMixer = require('./program-audio-mixer');
+const srtOutputManager = require('./srt-output-manager');
 
 // Emits 'returnProducerChanged' ({ streamId, kind, slot? }) whenever the active PGM/Talkback
 // producer for a stream changes (new producer, or the previous one closed). The publisher
@@ -31,6 +32,23 @@ const hlsWanted = new Set();
 // hlsWanted above: a QC operator's open session should keep its incident
 // clip buffer alive across a publisher reconnect, not just the initial start.
 const clipWanted = new Set();
+// Streams with server-side PGM+ambient program-audio mixing enabled (see
+// setProgramAudioMixEnabled) -- same "desired state survives stop/republish"
+// rationale as hlsWanted/clipWanted above.
+const programAudioMixWanted = new Set();
+// SRT program outputs (see services/srt-output-manager.js): outputId -> the
+// full srt_outputs DB row (see services/database.js). Same "desired state
+// survives stop/republish" rationale as hlsWanted/clipWanted/
+// programAudioMixWanted above -- an output's SOURCE stream going down and
+// coming back (or toggling program audio mixing, which replaces which
+// Producer is 'public') must bring the output back against the new
+// Producer(s), not leave it silently stuck on now-closed ones.
+const srtOutputsWanted = new Map();
+// Reverse index streamId -> Set<outputId>, so publishStream()'s auto-restart
+// (and the program-audio-mix restart path) can cheaply find which outputs
+// need reconnecting whenever a given SOURCE stream's Producers change,
+// without scanning every entry in srtOutputsWanted.
+const srtOutputsBySource = new Map();
 // Viewer peers: peerId -> { recvTransport, consumers: Map<consumerId, consumer>, rtpCapabilities }
 const peers = new Map();
 
@@ -45,6 +63,11 @@ const PGM_MAX_SLOTS = 3;
 // their audio to the admin's browser -- mediasoup measures RTP audio level directly.
 let audioLevelObserver = null;
 const pgmLevelMeta = new Map(); // producerId -> { streamId, slot }
+// Same technique, for the stream's "ambient" audio (its plain audio
+// Producer BEFORE any program-audio mixing -- see _trackAmbientLevel below):
+// lets the admin panel show a VU meter for the ambient source too, next to
+// the PGM ones, again without routing any audio to the browser.
+const ambientLevelMeta = new Map(); // producerId -> streamId
 
 // ======================== INIT ========================
 
@@ -70,10 +93,18 @@ async function init() {
   audioLevelObserver.on('volumes', (volumes) => {
     const byStream = new Map(); // streamId -> Array(PGM_MAX_SLOTS) of dBov|null
     for (const { producer, volume } of volumes) {
-      const meta = pgmLevelMeta.get(producer.id);
-      if (!meta) continue;
-      if (!byStream.has(meta.streamId)) byStream.set(meta.streamId, new Array(PGM_MAX_SLOTS).fill(null));
-      byStream.get(meta.streamId)[meta.slot] = volume;
+      const pgmMeta = pgmLevelMeta.get(producer.id);
+      if (pgmMeta) {
+        if (!byStream.has(pgmMeta.streamId)) byStream.set(pgmMeta.streamId, new Array(PGM_MAX_SLOTS).fill(null));
+        byStream.get(pgmMeta.streamId)[pgmMeta.slot] = volume;
+        continue;
+      }
+      // Not a PGM speaker -- check if it's a tracked ambient Producer instead
+      // (see _trackAmbientLevel) and emit its own, separate event for it.
+      const ambientStreamId = ambientLevelMeta.get(producer.id);
+      if (ambientStreamId) {
+        events.emit('ambientLevel', { streamId: ambientStreamId, level: volume });
+      }
     }
     for (const [streamId, levels] of byStream) {
       events.emit('pgmLevels', { streamId, levels });
@@ -126,6 +157,7 @@ async function publishStream(streamId, { transport, kind, rtpParameters, metadat
   if (kind === 'audio') {
     existing.audioProducer = producer;
     existing.audioTransport = transport;
+    _trackAmbientLevel(streamId, producer);
   } else {
     existing.producer = producer;
     existing.plainTransport = transport;
@@ -166,7 +198,62 @@ async function publishStream(streamId, { transport, kind, rtpParameters, metadat
     _scheduleClipRestart(streamId);
   }
 
+  // Same auto-restart rationale as HLS/clips above, for server-side program
+  // audio mixing (see program-audio-mixer.js): if this stream's audio
+  // Producer just got replaced (publisher stop/republish, or an SRT input
+  // reconnecting), rebuild the mix against the NEW ambient Producer instead
+  // of leaving the mixed output silently stuck on the old (now-closed) one.
+  // Only ever triggered by an AUDIO producer arriving (mixing has nothing to
+  // do with the video producer).
+  if (programAudioMixWanted.has(streamId) && kind === 'audio') {
+    _scheduleProgramAudioMixRestart(streamId);
+  }
+
+  // Same auto-restart rationale as HLS/clips/mix above, for any SRT program
+  // output configured to read FROM this stream (see srt-output-manager.js):
+  // its Producers just got replaced, so any output currently sending them
+  // needs to reconnect against the new ones instead of being left silently
+  // stuck on the old (now-closed) pair.
+  if (srtOutputsBySource.has(streamId) && existing.producer && (kind === 'video' || kind === 'audio')) {
+    for (const outputId of srtOutputsBySource.get(streamId)) _scheduleSrtOutputRestart(outputId);
+  }
+
   return { producerId: producer.id };
+}
+
+// Adds `producer` (a stream's plain/ambient audio Producer, BEFORE any
+// program-audio mixing swaps stream.audioProducer to a mixed one -- see
+// setProgramAudioMixEnabled) to the shared audioLevelObserver so the admin
+// panel can show a VU meter for the ambient source, same technique as PGM's
+// own pgmLevelMeta (see init()'s 'volumes' handler). Safe to call on every
+// (re)publish: mediasoup already removes a closed Producer from every
+// RtpObserver on its own (see the PGM 'close' handler's own comment on
+// this), so the only thing this needs to clean up itself is the metadata
+// map entry.
+function _trackAmbientLevel(streamId, producer) {
+  ambientLevelMeta.set(producer.id, streamId);
+  if (audioLevelObserver) {
+    audioLevelObserver.addProducer({ producerId: producer.id }).catch(() => {});
+  }
+  producer.observer.on('close', () => {
+    ambientLevelMeta.delete(producer.id);
+  });
+}
+
+/** Called by srt-ingest-manager.js (see its own LEVEL_RMS_REGEX docs) with a
+ * real ambient-audio RMS reading (dBFS) for `streamId`, parsed directly out
+ * of a GStreamer `level` element in that stream's ingest pipeline. This is
+ * the only mechanism that actually works for an SRT-origin stream's ambient
+ * VU meter: _trackAmbientLevel/audioLevelObserver above relies on the
+ * 'ssrc-audio-level' RTP header extension, which only a real WebRTC sender
+ * (a browser) adds automatically -- the hand-built RTP stream gst-launch
+ * produces here never includes it, so mediasoup has no way to compute a
+ * level for it on its own, no matter how loud the audio actually is.
+ * Shares the exact same 'ambientLevel' event (and payload shape) as that
+ * other path, so signaling.js's relay and web/viewer.js's handler need no
+ * changes at all -- only the SOURCE of truth changes. */
+function reportAmbientLevel(streamId, level) {
+  events.emit('ambientLevel', { streamId, level });
 }
 
 // streamId -> debounce timer (see _scheduleHlsRestart).
@@ -228,6 +315,126 @@ async function _restartClipFor(streamId) {
   await clipRecorder.startClipRecording(streamId, router, stream.producer, stream.audioProducer);
 }
 
+// streamId -> debounce timer (see _scheduleProgramAudioMixRestart) -- same
+// debouncing rationale as hlsRestartTimers/clipRestartTimers above.
+const programAudioMixRestartTimers = new Map();
+
+function _scheduleProgramAudioMixRestart(streamId) {
+  clearTimeout(programAudioMixRestartTimers.get(streamId));
+  programAudioMixRestartTimers.set(streamId, setTimeout(() => {
+    programAudioMixRestartTimers.delete(streamId);
+    _restartProgramAudioMixFor(streamId).catch((err) =>
+      console.error(`[ProgramAudioMixer] ${streamId}: auto-restart failed: ${err.message}`));
+  }, 500));
+}
+
+async function _restartProgramAudioMixFor(streamId) {
+  const stream = streams.get(streamId);
+  // stream.audioProducer here is the FRESH (post-republish) ambient
+  // Producer -- publishStream() just set it before calling us, and mixing
+  // was never actually swapped onto it yet (the old mix, if any, already
+  // died along with its now-closed ambient input). Mirrors startMix's own
+  // "caller keeps the ambient Producer referenced" contract.
+  if (!stream?.audioProducer || stream.audioProducer.closed) return;
+  await programAudioMixer.startMix(streamId, router, stream.audioProducer, (outputProducer) => {
+    stream.ambientAudioProducer = stream.audioProducer;
+    stream.audioProducer = outputProducer;
+  });
+  _syncProgramAudioMixerSlots(streamId);
+  _restartSrtOutputsForSource(streamId);
+}
+
+// streamId -> debounce timer (see _scheduleSrtOutputRestart) -- same
+// debouncing rationale as hlsRestartTimers/clipRestartTimers above (though
+// here it also covers the SOURCE stream's video/audio Producers landing
+// separately on a fresh publish, same two-calls-a-few-ms-apart pattern).
+const srtOutputRestartTimers = new Map();
+
+function _scheduleSrtOutputRestart(outputId) {
+  clearTimeout(srtOutputRestartTimers.get(outputId));
+  srtOutputRestartTimers.set(outputId, setTimeout(() => {
+    srtOutputRestartTimers.delete(outputId);
+    _restartSrtOutputFor(outputId).catch((err) =>
+      console.error(`[SrtOutput] ${outputId}: auto-restart failed: ${err.message}`));
+  }, 500));
+}
+
+async function _restartSrtOutputFor(outputId) {
+  const row = srtOutputsWanted.get(outputId);
+  if (!row) return;
+  const stream = streams.get(row.source_stream_id);
+  if (!stream?.producer || stream.producer.closed) return;
+  await srtOutputManager.startOutput(row, router, stream.producer, stream.audioProducer);
+}
+
+// Schedules a (debounced) restart for every SRT output currently configured
+// to read FROM `streamId` -- called whenever that stream's PUBLIC audio
+// Producer identity changes for a reason OTHER than a fresh
+// publishStream() call (which already has its own hook): toggling program
+// audio mixing on/off swaps stream.audioProducer between the plain ambient
+// one and the mixed one, and any output already sending the old Producer
+// needs to reconnect against whichever one is current now.
+function _restartSrtOutputsForSource(streamId) {
+  for (const outputId of srtOutputsBySource.get(streamId) || []) _scheduleSrtOutputRestart(outputId);
+}
+
+/** Starts (or restarts/reconfigures, if already running) the SRT output
+ * described by `outputRow` (a row from db.getSrtOutputs()/getSrtOutputById()).
+ * Registers it in `srtOutputsWanted`/`srtOutputsBySource` first, so the
+ * desired state survives the source stream stopping/republishing or toggling
+ * program audio mixing (see the auto-restart hooks above) -- same "desired
+ * state survives republish" convention as hlsWanted/clipWanted/
+ * programAudioMixWanted. Unlike those (ephemeral per-stream toggles),
+ * `outputRow` is itself a persisted DB row (see index.js's /api/srt-outputs
+ * routes), so THIS call is always explicit (create/edit/start), never
+ * reacting to a Producer race -- safe to await the real start/failure
+ * directly instead of going through the debounced scheduler. */
+async function startSrtOutput(outputRow) {
+  const previous = srtOutputsWanted.get(outputRow.output_id);
+  if (previous && previous.source_stream_id !== outputRow.source_stream_id) {
+    srtOutputsBySource.get(previous.source_stream_id)?.delete(outputRow.output_id);
+  }
+  srtOutputsWanted.set(outputRow.output_id, outputRow);
+  if (!srtOutputsBySource.has(outputRow.source_stream_id)) {
+    srtOutputsBySource.set(outputRow.source_stream_id, new Set());
+  }
+  srtOutputsBySource.get(outputRow.source_stream_id).add(outputRow.output_id);
+  await _restartSrtOutputFor(outputRow.output_id);
+}
+
+/** Stops the SRT output for `outputId` (no-op if not running/registered) and
+ * forgets it entirely (NOT the "desired state survives republish" pattern --
+ * an explicit stop/delete really means stop, same as srt-ingest-manager.js's
+ * own stopInput). */
+function stopSrtOutput(outputId) {
+  const row = srtOutputsWanted.get(outputId);
+  srtOutputsWanted.delete(outputId);
+  if (row) srtOutputsBySource.get(row.source_stream_id)?.delete(outputId);
+  clearTimeout(srtOutputRestartTimers.get(outputId));
+  srtOutputRestartTimers.delete(outputId);
+  srtOutputManager.stopOutput(outputId);
+}
+
+/** Computes the currently active PGM slots for `streamId` (as
+ * [{ slot, producer }], skipping empty/closed ones) and tells
+ * program-audio-mixer.js to reconcile its live mix against them. No-op if
+ * mixing isn't enabled for this stream. Called whenever a PGM slot
+ * changes (see produceReturnAudio's 'pgmSlotsChanged' emit sites) AND right
+ * after (re)starting the mix itself, so already-active speakers are picked
+ * up immediately instead of waiting for the next slot change. */
+function _syncProgramAudioMixerSlots(streamId) {
+  if (!programAudioMixWanted.has(streamId)) return;
+  const stream = streams.get(streamId);
+  if (!stream) return;
+  const slots = stream.returnProducers?.pgm;
+  if (!Array.isArray(slots)) return;
+  const activeSlots = [];
+  slots.forEach((entry, slot) => {
+    if (entry && !entry.producer.closed) activeSlots.push({ slot, producer: entry.producer });
+  });
+  programAudioMixer.syncPgmSlots(streamId, router, activeSlots);
+}
+
 /** Called by index.js when a QC session opens/closes (or on close-the-day/
  * delete) on `streamId`. Starts/stops the rolling incident-clip buffer (see
  * clip-recorder.js); the desired state is remembered in `clipWanted` so it
@@ -274,6 +481,68 @@ async function setHlsEnabled(streamId, enabled) {
   return { streamId, hlsEnabled: enabled };
 }
 
+/** General-purpose toggle (any stream: camera-origin or SRT-origin, see
+ * 'setProgramAudioMix' in ws/signaling.js, gated by canManageStream rather
+ * than ws._streamId since an SRT-origin stream has no owning WS connection
+ * at all). Mixes this stream's current ("ambient") audio with its live PGM
+ * speakers into one Producer (see program-audio-mixer.js), replacing
+ * `stream.audioProducer` with the mixed result -- every consumer of it
+ * (viewers, QC, HLS, clip recording) keeps reading that same field
+ * unmodified. Talkback is NEVER mixed in (stays private/IFB). Desired state
+ * is remembered in `programAudioMixWanted` so it survives a stop/republish
+ * cycle, same as hlsWanted/clipWanted. */
+async function setProgramAudioMixEnabled(streamId, enabled) {
+  const stream = streams.get(streamId);
+  if (!stream) throw new Error(`Stream not found: ${streamId}`);
+  if (enabled) {
+    programAudioMixWanted.add(streamId);
+    if (!programAudioMixer.isRunning(streamId)) {
+      const ambient = stream.audioProducer;
+      if (!ambient || ambient.closed) throw new Error('No hay audio todav\u00eda para mezclar en este stream');
+      await programAudioMixer.startMix(streamId, router, ambient, (outputProducer) => {
+        stream.ambientAudioProducer = ambient;
+        stream.audioProducer = outputProducer;
+      });
+      _syncProgramAudioMixerSlots(streamId);
+    }
+  } else {
+    programAudioMixWanted.delete(streamId);
+    clearTimeout(programAudioMixRestartTimers.get(streamId));
+    programAudioMixRestartTimers.delete(streamId);
+    programAudioMixer.stopMix(streamId);
+    // Restore the plain ambient Producer as the public one -- it was kept
+    // alive (never closed) by startMix for exactly this purpose.
+    if (stream.ambientAudioProducer && !stream.ambientAudioProducer.closed) {
+      stream.audioProducer = stream.ambientAudioProducer;
+    }
+    delete stream.ambientAudioProducer;
+  }
+  // Either direction just swapped which Producer is stream.audioProducer --
+  // any SRT output reading from this stream needs to reconnect against it.
+  _restartSrtOutputsForSource(streamId);
+  return { streamId, programAudioMixEnabled: enabled };
+}
+
+/** Admin-only: adjusts the ambient audio's own gain within the server-side
+ * program audio mix (see program-audio-mixer.js/.py's "volume" element on
+ * the ambient branch) -- independent of each PGM speaker's own per-slot
+ * volume (setPgmSlotVolume above). Recorded on the stream regardless of
+ * whether mixing is currently running (programAudioMixer.setAmbientVolume
+ * remembers it too, see that module's own docs), so a value set while
+ * mixing is off -- or before a stream reconnect tears the mixer process
+ * down and a fresh one comes back up -- is still applied the moment mixing
+ * (re)starts, instead of silently resetting to 100% every time. */
+function setAmbientVolume(streamId, volume) {
+  const stream = streams.get(streamId);
+  if (!stream) throw new Error(`Stream not found: ${streamId}`);
+  let v = Number(volume);
+  if (!Number.isFinite(v)) v = 1;
+  v = Math.max(0, Math.min(2, v));
+  stream.ambientVolume = v;
+  programAudioMixer.setAmbientVolume(streamId, v);
+  return { streamId, ambientVolume: v };
+}
+
 function unpublishStream(streamId) {
   const stream = streams.get(streamId);
   if (!stream) return;
@@ -283,6 +552,27 @@ function unpublishStream(streamId) {
   hlsRestartTimers.delete(streamId);
   clearTimeout(clipRestartTimers.get(streamId));
   clipRestartTimers.delete(streamId);
+  clearTimeout(programAudioMixRestartTimers.get(streamId));
+  programAudioMixRestartTimers.delete(streamId);
+  // Stop (NOT forget -- see srtOutputsBySource's own "desired state
+  // survives republish" comment) every SRT output reading FROM this stream:
+  // its Producers are about to close, so sending them any further would
+  // just be feeding a closed Producer. publishStream()'s own auto-restart
+  // hook brings each one back automatically if/when this stream republishes.
+  for (const outputId of srtOutputsBySource.get(streamId) || []) {
+    clearTimeout(srtOutputRestartTimers.get(outputId));
+    srtOutputRestartTimers.delete(outputId);
+    srtOutputManager.stopOutput(outputId);
+  }
+  // Stop program audio mixing (NOT programAudioMixWanted.delete() -- same
+  // "desired state survives republish" rationale as HLS/clips below) and
+  // close the ambient Producer it was keeping alive: stream.audioProducer
+  // below only closes whichever Producer is CURRENTLY public (the mixed
+  // one, if mixing was on), which would otherwise leak the kept-alive
+  // ambient one.
+  programAudioMixer.stopMix(streamId);
+  try { stream.ambientAudioProducer?.close(); } catch (_) {}
+  delete stream.ambientAudioProducer;
   try { stream.producer?.close(); } catch (_) {}
   try { stream.plainTransport?.close(); } catch (_) {}
   try { stream.audioProducer?.close(); } catch (_) {}
@@ -295,9 +585,6 @@ function unpublishStream(streamId) {
   for (const entry of stream.returnProducers?.pgm || []) {
     if (entry) { try { entry.producer.close(); } catch (_) {} }
   }
-  // Stop RIST relays
-  ristRelay.stopRelay(`${streamId}-video`);
-  ristRelay.stopRelay(`${streamId}-audio`);
   // Stop HLS output too (NOT hlsWanted.delete() -- the desired state stays
   // remembered so it comes back automatically if this stream republishes,
   // see publishStream's auto-restart above; a real full stop leaves the
@@ -334,6 +621,12 @@ function getActiveStreams() {
       talkbackPeerId: s.talkbackPeerId || null,
       onAir: !!s.onAir,
       hlsEnabled: hlsWanted.has(id),
+      programAudioMixEnabled: programAudioMixWanted.has(id),
+      // Only actually audible/meaningful while programAudioMixEnabled is
+      // true (see setAmbientVolume's own docs) -- the UI disables the fader
+      // otherwise, same convention as a PGM slot's disabled volume slider
+      // when that slot has nobody in it.
+      ambientVolume: s.ambientVolume ?? 1,
     });
   }
   return result;
@@ -598,6 +891,7 @@ async function produceReturnAudio(peerId, streamId, kind, rtpParameters, user) {
       // taking down every stream for every viewer, not just this PGM slot.
       events.emit('returnProducerChanged', { streamId, kind, slot });
       events.emit('pgmSlotsChanged', { streamId });
+      _syncProgramAudioMixerSlots(streamId);
     }
   });
 
@@ -616,6 +910,7 @@ async function produceReturnAudio(peerId, streamId, kind, rtpParameters, user) {
 
   events.emit('returnProducerChanged', { streamId, kind, slot });
   events.emit('pgmSlotsChanged', { streamId });
+  _syncProgramAudioMixerSlots(streamId);
   return { producerId: producer.id, slot };
 }
 
@@ -1161,11 +1456,19 @@ function resetAll() {
     }
   }
   streams.clear();
-  ristRelay.stopAll();
+  programAudioMixer.stopAll();
+  programAudioMixWanted.clear();
+  for (const t of programAudioMixRestartTimers.values()) clearTimeout(t);
+  programAudioMixRestartTimers.clear();
   hlsManager.stopAll();
   hlsWanted.clear();
   clipRecorder.stopAll();
   clipWanted.clear();
+  srtOutputManager.stopAll();
+  srtOutputsWanted.clear();
+  srtOutputsBySource.clear();
+  for (const t of srtOutputRestartTimers.values()) clearTimeout(t);
+  srtOutputRestartTimers.clear();
   // Close all viewer transports
   for (const [id, p] of peers) {
     for (const c of p.consumers.values()) try { c.close(); } catch (_) {}
@@ -1201,6 +1504,11 @@ module.exports = {
   setOnAir,
   setHlsEnabled,
   setClipRecordingEnabled,
+  setProgramAudioMixEnabled,
+  setAmbientVolume,
+  reportAmbientLevel,
+  startSrtOutput,
+  stopSrtOutput,
   getActivePgmSlots,
   setReturnProducerPaused,
   setPgmSlotVolume,

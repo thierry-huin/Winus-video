@@ -52,6 +52,27 @@ function regenerateStreamHlsLink(streamId) {
   return key;
 }
 
+// Idempotently makes sure a stream has BOTH a guest-link and an HLS-link key,
+// same creation logic 'createPlainTransport' below already runs inline for a
+// camera/WebRTC publisher's video producer -- but callable from any OTHER
+// stream origin that never goes through that WS handshake at all. SRT
+// contribution inputs (see services/srt-ingest-manager.js) are exactly that
+// case: they call ms.createPlainTransport/publishStream directly, so without
+// this, GET /api/streams/:id/link (and its HLS equivalent) 404 FOREVER with
+// "Stream has never published yet" for every SRT-origin stream, even though
+// it's genuinely live -- no key was ever generated to hand out. No-op if a
+// key already exists (e.g. this input reconnected) -- the SAME link must
+// keep working across that, exactly like a camera stream's guest link
+// survives a publisher reconnect.
+function ensureStreamLinkKeys(streamId) {
+  if (!streamGuestKeys.has(streamId)) {
+    streamGuestKeys.set(streamId, crypto.randomBytes(9).toString('base64url'));
+  }
+  if (!streamHlsKeys.has(streamId)) {
+    streamHlsKeys.set(streamId, crypto.randomBytes(9).toString('base64url'));
+  }
+}
+
 // Guests (viewers connected via a "?s=...&k=..." link, see authGuest) that
 // are currently attached to a given stream -- used by the admin panel to
 // list + disconnect them individually (see disconnectGuest below).
@@ -138,6 +159,16 @@ function setupSignaling(wss, jwtSecret) {
   // routing their audio to the viewing browser.
   ms.events.on('pgmLevels', ({ streamId, levels }) => {
     const msg = JSON.stringify({ type: 'pgmLevels', streamId, levels });
+    for (const c of clients.values()) {
+      if (c.ws.readyState === 1 && canManageStream(streamId, c.role, c.user)) c.ws.send(msg);
+    }
+  });
+
+  // Same deal for the ambient audio level (see mediasoup-manager.js's
+  // ambientLevelMeta / audioLevelObserver 'volumes' callback) -- mirror of
+  // pgmLevels above, just a single level per stream instead of per-slot.
+  ms.events.on('ambientLevel', ({ streamId, level }) => {
+    const msg = JSON.stringify({ type: 'ambientLevel', streamId, level });
     for (const c of clients.values()) {
       if (c.ws.readyState === 1 && canManageStream(streamId, c.role, c.user)) c.ws.send(msg);
     }
@@ -304,12 +335,7 @@ async function handleMessage(ws, msg, jwtSecret, getPeer, setPeer) {
         ws._transports.video = result.transport;
         ws._streamId = streamId;
         channelOwners.set(streamId, { peerId, user: peerUser });
-        if (!streamGuestKeys.has(streamId)) {
-          streamGuestKeys.set(streamId, crypto.randomBytes(9).toString('base64url'));
-        }
-        if (!streamHlsKeys.has(streamId)) {
-          streamHlsKeys.set(streamId, crypto.randomBytes(9).toString('base64url'));
-        }
+        ensureStreamLinkKeys(streamId);
         broadcastChannelStatus();
       }
       send(ws, {
@@ -577,6 +603,25 @@ async function handleMessage(ws, msg, jwtSecret, getPeer, setPeer) {
       break;
     }
 
+    case 'setAmbientVolume': {
+      // Ambient-vs-PGM balance in the server-side program audio mix (see
+      // mediasoup-manager.js/program-audio-mixer.js/.py's "volume" element
+      // on the ambient branch) -- unlike setPgmVolume above (which relays to
+      // the PUBLISHER's own GStreamer mixer via tools/publish.js, and so
+      // only ever worked for a camera-origin stream with an owning WS
+      // connection, see its docs), the gain change happens directly
+      // server-side, so this works identically for SRT-origin streams too.
+      // Only actually audible while program audio mixing is enabled for
+      // this stream (see setProgramAudioMix below) -- a harmless no-op
+      // otherwise, same as adjusting an empty PGM slot's volume.
+      if (!peerId) throw new Error('Not authenticated');
+      if (!canManageStream(msg.streamId, peerRole, peerUser)) throw new Error('Permission denied');
+      const result = ms.setAmbientVolume(msg.streamId, msg.volume);
+      send(ws, { type: 'ok', requestId: msg.requestId, ...result });
+      broadcastStreams();
+      break;
+    }
+
     case 'pauseReturn':
     case 'resumeReturn': {
       if (!peerId) throw new Error('Not authenticated');
@@ -600,14 +645,18 @@ async function handleMessage(ws, msg, jwtSecret, getPeer, setPeer) {
       send(ws, { type: 'ok', requestId: msg.requestId });
       break;
 
-    case 'enableRist': {
-      // Publisher requests RIST relay for a transport -- restrict to the
-      // actual owning publisher (same pattern as 'unpublish'/'setOnAir'
-      // above), since this spins up a relay process keyed off ws._streamId.
-      if (!ws._streamId) throw new Error('Only the stream publisher can enable RIST relay');
-      const ristRelay = require('../services/rist-relay');
-      const rp = ristRelay.startRelay(`${ws._streamId}-${msg.rtpPort}`, msg.rtpPort);
-      send(ws, { type: 'ristEnabled', requestId: msg.requestId, ristPort: rp });
+    case 'setProgramAudioMix': {
+      // Server-side PGM+ambient mixing toggle (see services/program-audio-mixer.js).
+      // Gated the same way as setHlsEnabled/Talkback-listen (canManageStream), NOT
+      // restricted to ws._streamId like setOnAir/setHlsEnabled -- unlike those, this
+      // must also work for a stream with no owning WS connection at all (e.g. an
+      // SRT input started directly by srt-ingest-manager.js), so an admin/superadmin
+      // (or the owning publisher for a camera stream) can toggle it either way.
+      if (!peerId) throw new Error('Not authenticated');
+      if (!canManageStream(msg.streamId, peerRole, peerUser)) throw new Error('Permission denied');
+      const result = await ms.setProgramAudioMixEnabled(msg.streamId, !!msg.enabled);
+      send(ws, { type: 'ok', requestId: msg.requestId, ...result });
+      broadcastStreams();
       break;
     }
 
@@ -711,6 +760,6 @@ function resetSignaling() {
 
 module.exports = {
   setupSignaling, getStreamGuestLink, regenerateStreamGuestLink,
-  getStreamHlsLink, regenerateStreamHlsLink,
+  getStreamHlsLink, regenerateStreamHlsLink, ensureStreamLinkKeys,
   resetSignaling, canManageStream, broadcastQcAlert,
 };

@@ -11,6 +11,12 @@ const config = require('./config');
 const ms = require('./services/mediasoup-manager');
 const db = require('./services/database');
 const clipRecorder = require('./services/clip-recorder');
+const srtIngestManager = require('./services/srt-ingest-manager');
+// Only used here for isRunning() status checks (read-only) -- all actual
+// start/stop/restart calls go through ms.startSrtOutput/ms.stopSrtOutput,
+// since mediasoup-manager.js owns the Producers an output reads from and
+// the "desired state survives republish" bookkeeping (srtOutputsWanted).
+const srtOutputManager = require('./services/srt-output-manager');
 const {
   setupSignaling, getStreamGuestLink, regenerateStreamGuestLink,
   getStreamHlsLink, regenerateStreamHlsLink,
@@ -62,6 +68,34 @@ function authMiddleware(requiredRoles) {
 
 async function main() {
   await ms.init();
+
+  // Auto-start every SRT input left enabled from a previous run (same
+  // "desired state persists across a backend restart" expectation as the
+  // rest of this system's enabled/wanted toggles, except this one actually
+  // IS persisted to disk since srt_inputs is a real DB table, unlike the
+  // in-memory hlsWanted/clipWanted/programAudioMixWanted sets).
+  for (const row of db.getEnabledSrtInputs()) {
+    try {
+      await srtIngestManager.startInput(row);
+      if (row.program_audio_mix_enabled) await ms.setProgramAudioMixEnabled(row.stream_id, true);
+    } catch (err) {
+      console.error(`[SrtIngest] Failed to auto-start "${row.stream_name}" (id=${row.id}): ${err.message}`);
+    }
+  }
+
+  // Same "desired state persists across a backend restart" expectation for
+  // SRT program outputs (see services/srt-output-manager.js). Safe to call
+  // even if an output's source stream isn't live yet -- ms.startSrtOutput
+  // just registers the desired state either way, and publishStream()'s own
+  // auto-restart hook brings the output up for real once its source
+  // actually (re)publishes.
+  for (const row of db.getEnabledSrtOutputs()) {
+    try {
+      await ms.startSrtOutput(row);
+    } catch (err) {
+      console.error(`[SrtOutput] Failed to auto-start "${row.output_name}" (id=${row.id}): ${err.message}`);
+    }
+  }
 
   const app = express();
   // Default express.json() limit is 100kb -- a QC incident's snapshot
@@ -249,6 +283,389 @@ async function main() {
     const ok = db.deleteUser(parseInt(req.params.id));
     if (!ok) return res.status(404).json({ error: 'User not found or protected' });
     res.json({ ok: true });
+  });
+
+  // ── SRT contribution inputs (admin/superadmin only -- this opens public UDP
+  // ports / makes outbound network connections, same sensitivity level as
+  // Reset Server, so NOT delegated to 'publisher' like the rest of the
+  // stream-management routes above) ──
+  const srtAuth = authMiddleware(['admin', 'superadmin']);
+
+  // Same EXTERNAL_IP-over-Host-header preference as buildGuestLinkUrl/
+  // buildHlsLinkUrl above, so the copied URL is correct regardless of
+  // reverse-proxy quirks. Only meaningful for listener mode -- a caller-mode
+  // input has no inbound address for a remote encoder to dial.
+  function buildSrtUrl(row) {
+    if (row.mode !== 'listener') return null;
+    const externalIp = process.env.EXTERNAL_IP || 'YOUR_SERVER_IP';
+    return `srt://${externalIp}:${row.listen_port}`;
+  }
+
+  // The real passphrase is NEVER sent to the browser (same "show it once, or
+  // not at all" principle as a stored password) -- only whether one is set,
+  // so the UI can render an 'editar/quitar cifrado' affordance without ever
+  // round-tripping the secret itself. srt-ingest-manager.js still reads the
+  // raw db row directly (see startInput), this masking only applies here,
+  // at the HTTP response boundary.
+  function withSrtStatus(row) {
+    const { passphrase, pbkeylen, srt_streamid, ...rest } = row;
+    return {
+      ...rest,
+      hasPassphrase: !!passphrase,
+      pbkeylen: passphrase ? pbkeylen : null,
+      // Same "never round-tripped to the browser" treatment as passphrase
+      // above -- this can embed a password of its own (e.g. Haivision-style
+      // '#!::...,s=<secret>', see srt-ingest-manager.js), so only whether
+      // one is set gets exposed, never the real value.
+      hasSrtStreamId: !!srt_streamid,
+      status: srtIngestManager.getStatus(row.stream_id),
+      srtUrl: buildSrtUrl(row),
+    };
+  }
+
+  // Sanitizes an admin-supplied custom stream id down to a safe charset (this
+  // becomes part of URLs -- guest/HLS links, see buildGuestLinkUrl/
+  // buildHlsLinkUrl -- and a mediasoup streamId, so anything outside
+  // [a-zA-Z0-9-_] is rejected rather than silently stripped, to avoid
+  // surprising the admin with an id that doesn't match what they typed).
+  // Returns null for an empty/omitted input, meaning "auto-generate one".
+  function sanitizeStreamId(raw) {
+    const trimmed = (raw || '').trim();
+    if (!trimmed) return null;
+    if (!/^[a-zA-Z0-9_-]{2,64}$/.test(trimmed)) {
+      throw new Error('El ID personalizado solo puede tener letras, n\u00fameros, guiones y guion bajo (2-64 caracteres)');
+    }
+    return trimmed;
+  }
+
+  // SRT's own passphrase length requirement (libsrt validates this too, but
+  // failing fast here with a clear message beats a cryptic gst-launch error
+  // only visible in the server logs once the input actually tries to start).
+  function validatePassphrase(passphrase) {
+    if (passphrase && (passphrase.length < 10 || passphrase.length > 79)) {
+      throw new Error('La passphrase SRT debe tener entre 10 y 79 caracteres');
+    }
+  }
+
+  // libsrt caps SRTO_STREAMID at 512 bytes -- same "fail fast with a clear
+  // message" rationale as validatePassphrase above.
+  function validateSrtStreamId(srtStreamId) {
+    if (srtStreamId && srtStreamId.length > 512) {
+      throw new Error('El Stream ID SRT no puede superar los 512 caracteres');
+    }
+  }
+
+  // Matches the range actually exposed in docker-compose.yml -- a listen
+  // port outside this range would silently never be reachable from the
+  // public internet, confusingly leaving a listener-mode input forever
+  // "waiting for connection" with no indication why.
+  const SRT_LISTEN_MIN_PORT = parseInt(process.env.SRT_LISTEN_MIN_PORT || '10501', 10);
+  const SRT_LISTEN_MAX_PORT = parseInt(process.env.SRT_LISTEN_MAX_PORT || '10600', 10);
+  function validListenPort(port) {
+    return Number.isInteger(port) && port >= SRT_LISTEN_MIN_PORT && port <= SRT_LISTEN_MAX_PORT;
+  }
+
+  app.get('/api/srt-inputs', srtAuth, (req, res) => {
+    res.json(db.getSrtInputs().map(withSrtStatus));
+  });
+
+  app.post('/api/srt-inputs', srtAuth, async (req, res) => {
+    const {
+      streamName, mode, listenPort, remoteHost, remotePort, videoCodec, latencyMs, enabled,
+      streamId: customStreamId, passphrase, pbkeylen, srtStreamId,
+    } = req.body;
+    if (!streamName) return res.status(400).json({ error: 'streamName required' });
+    if (!['listener', 'caller'].includes(mode)) return res.status(400).json({ error: 'mode must be "listener" or "caller"' });
+    if (mode === 'listener' && !validListenPort(listenPort)) {
+      return res.status(400).json({
+        error: `listenPort required for listener mode, and must be between ${SRT_LISTEN_MIN_PORT} and ${SRT_LISTEN_MAX_PORT}`,
+      });
+    }
+    if (mode === 'caller' && (!remoteHost || !(Number.isInteger(remotePort) && remotePort > 0))) {
+      return res.status(400).json({ error: 'remoteHost and remotePort required for caller mode' });
+    }
+    if (videoCodec && !['h264', 'h265'].includes(videoCodec)) {
+      return res.status(400).json({ error: 'videoCodec must be "h264" or "h265"' });
+    }
+    let streamId;
+    try {
+      validatePassphrase(passphrase);
+      validateSrtStreamId(srtStreamId);
+      // Admin-chosen id if given (e.g. to match an existing naming scheme);
+      // otherwise auto-generated so it can never collide with a camera-origin
+      // publisher's own streamId convention ("stream-<index>", see
+      // installer/video_publisher.py) or another SRT input's.
+      streamId = sanitizeStreamId(customStreamId) || `srt-${Date.now()}`;
+    } catch (err) {
+      return res.status(400).json({ error: err.message });
+    }
+    let row;
+    try {
+      row = db.createSrtInput({
+        streamId, streamName, mode, listenPort, remoteHost, remotePort, videoCodec, latencyMs, enabled,
+        passphrase, pbkeylen, srtStreamId,
+      });
+    } catch (err) {
+      if (/UNIQUE constraint/.test(err.message)) {
+        return res.status(409).json({ error: `Ya existe una entrada con el ID "${streamId}"` });
+      }
+      console.error('[SrtIngest] Failed to create SRT input:', err);
+      return res.status(500).json({ error: err.message });
+    }
+    if (row.enabled) {
+      try {
+        await srtIngestManager.startInput(row);
+      } catch (err) {
+        return res.status(500).json({ error: `Created but failed to start: ${err.message}`, ...withSrtStatus(row) });
+      }
+    }
+    res.status(201).json(withSrtStatus(row));
+  });
+
+  app.put('/api/srt-inputs/:id', srtAuth, async (req, res) => {
+    const id = parseInt(req.params.id);
+    const {
+      streamName, mode, listenPort, remoteHost, remotePort, videoCodec, latencyMs,
+      passphrase, pbkeylen, srtStreamId,
+    } = req.body;
+    if (mode && !['listener', 'caller'].includes(mode)) return res.status(400).json({ error: 'Invalid mode' });
+    if (videoCodec && !['h264', 'h265'].includes(videoCodec)) return res.status(400).json({ error: 'Invalid videoCodec' });
+    if (listenPort !== undefined && listenPort !== null && !validListenPort(listenPort)) {
+      return res.status(400).json({
+        error: `listenPort must be between ${SRT_LISTEN_MIN_PORT} and ${SRT_LISTEN_MAX_PORT}`,
+      });
+    }
+    try {
+      validatePassphrase(passphrase);
+      validateSrtStreamId(srtStreamId);
+    } catch (err) {
+      return res.status(400).json({ error: err.message });
+    }
+    const row = db.updateSrtInput(id, {
+      streamName, mode, listenPort, remoteHost, remotePort, videoCodec, latencyMs,
+      passphrase, pbkeylen, srtStreamId,
+    });
+    if (!row) return res.status(404).json({ error: 'SRT input not found' });
+    // Restart against the new config if it was already running -- startInput()
+    // is itself idempotent (stops any previous session first).
+    if (srtIngestManager.isRunning(row.stream_id)) {
+      try {
+        await srtIngestManager.startInput(row);
+      } catch (err) {
+        return res.status(500).json({ error: `Updated but failed to restart: ${err.message}`, ...withSrtStatus(row) });
+      }
+    }
+    res.json(withSrtStatus(row));
+  });
+
+  app.delete('/api/srt-inputs/:id', srtAuth, (req, res) => {
+    const id = parseInt(req.params.id);
+    const row = db.getSrtInputById(id);
+    if (!row) return res.status(404).json({ error: 'SRT input not found' });
+    srtIngestManager.stopInput(row.stream_id);
+    db.deleteSrtInput(id);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/srt-inputs/:id/start', srtAuth, async (req, res) => {
+    const id = parseInt(req.params.id);
+    const row = db.setSrtInputEnabled(id, true);
+    if (!row) return res.status(404).json({ error: 'SRT input not found' });
+    try {
+      await srtIngestManager.startInput(row);
+      if (row.program_audio_mix_enabled) await ms.setProgramAudioMixEnabled(row.stream_id, true);
+    } catch (err) {
+      return res.status(500).json({ error: err.message, ...withSrtStatus(row) });
+    }
+    res.json(withSrtStatus(row));
+  });
+
+  app.post('/api/srt-inputs/:id/stop', srtAuth, (req, res) => {
+    const id = parseInt(req.params.id);
+    const row = db.setSrtInputEnabled(id, false);
+    if (!row) return res.status(404).json({ error: 'SRT input not found' });
+    srtIngestManager.stopInput(row.stream_id);
+    res.json(withSrtStatus(row));
+  });
+
+  // Separate from the general 'setProgramAudioMix' WS toggle (which is
+  // ephemeral, like HLS/clip recording, for every stream regardless of
+  // origin): this ALSO persists the choice on the srt_inputs row so it's
+  // correctly re-applied the next time this input auto-starts on backend
+  // boot (see main()'s startup loop below) -- camera-origin streams have no
+  // persisted row to restore from, so they don't get this.
+  app.post('/api/srt-inputs/:id/program-audio-mix', srtAuth, async (req, res) => {
+    const id = parseInt(req.params.id);
+    const row = db.setSrtInputProgramAudioMix(id, !!req.body.enabled);
+    if (!row) return res.status(404).json({ error: 'SRT input not found' });
+    if (srtIngestManager.isRunning(row.stream_id)) {
+      try {
+        await ms.setProgramAudioMixEnabled(row.stream_id, !!req.body.enabled);
+      } catch (err) {
+        return res.status(500).json({ error: err.message, ...withSrtStatus(row) });
+      }
+    }
+    res.json(withSrtStatus(row));
+  });
+
+  // ── SRT program outputs (see services/srt-output-manager.js) -- re-sends an
+  // EXISTING stream's current video + (already mixed, if program audio mixing
+  // is on for it) audio out to an external SRT decoder. Same admin/superadmin-
+  // only sensitivity as srt-inputs above (opens public UDP ports / makes
+  // outbound network connections). ──
+
+  // Same EXTERNAL_IP-over-Host-header preference as buildSrtUrl above --
+  // only meaningful for listener mode (a caller-mode output has no inbound
+  // address for a remote decoder to dial).
+  function buildSrtOutputUrl(row) {
+    if (row.mode !== 'listener') return null;
+    const externalIp = process.env.EXTERNAL_IP || 'YOUR_SERVER_IP';
+    return `srt://${externalIp}:${row.listen_port}`;
+  }
+
+  // Same "never send the real passphrase to the browser" principle as
+  // withSrtStatus above, now also covering srt_streamid (see its own comment
+  // in database.js -- this can embed a password of its own).
+  function withSrtOutputStatus(row) {
+    const { passphrase, pbkeylen, srt_streamid, ...rest } = row;
+    return {
+      ...rest,
+      hasPassphrase: !!passphrase,
+      pbkeylen: passphrase ? pbkeylen : null,
+      hasSrtStreamId: !!srt_streamid,
+      status: { running: srtOutputManager.isRunning(row.output_id) },
+      srtUrl: buildSrtOutputUrl(row),
+    };
+  }
+
+  app.get('/api/srt-outputs', srtAuth, (req, res) => {
+    res.json(db.getSrtOutputs().map(withSrtOutputStatus));
+  });
+
+  // Unlike srt_inputs' streamId (auto-generated, brand new), an output's
+  // sourceStreamId must reference a stream that actually exists right now --
+  // there's no point pre-wiring an output at a streamId nothing will ever
+  // publish to. Deliberately checked against the SAME live registry GET
+  // /api/streams already exposes (ms.getActiveStreams()), not some separate
+  // allowlist, so this can never drift out of sync with reality.
+  function validSourceStreamId(streamId) {
+    return ms.getActiveStreams().some((s) => s.streamId === streamId);
+  }
+
+  app.post('/api/srt-outputs', srtAuth, async (req, res) => {
+    const {
+      outputName, sourceStreamId, mode, listenPort, remoteHost, remotePort, latencyMs, enabled,
+      passphrase, pbkeylen, srtStreamId,
+    } = req.body;
+    if (!outputName) return res.status(400).json({ error: 'outputName required' });
+    if (!sourceStreamId) return res.status(400).json({ error: 'sourceStreamId required' });
+    if (!validSourceStreamId(sourceStreamId)) {
+      return res.status(400).json({ error: `No existe ning\u00fan stream activo con id "${sourceStreamId}"` });
+    }
+    if (!['listener', 'caller'].includes(mode)) return res.status(400).json({ error: 'mode must be "listener" or "caller"' });
+    if (mode === 'listener' && !validListenPort(listenPort)) {
+      return res.status(400).json({
+        error: `listenPort required for listener mode, and must be between ${SRT_LISTEN_MIN_PORT} and ${SRT_LISTEN_MAX_PORT}`,
+      });
+    }
+    if (mode === 'caller' && (!remoteHost || !(Number.isInteger(remotePort) && remotePort > 0))) {
+      return res.status(400).json({ error: 'remoteHost and remotePort required for caller mode' });
+    }
+    try {
+      validatePassphrase(passphrase);
+      validateSrtStreamId(srtStreamId);
+    } catch (err) {
+      return res.status(400).json({ error: err.message });
+    }
+    // Always auto-generated (unlike srt_inputs' streamId, an output has no
+    // guest/HLS-link identity of its own for an admin to want to customize) --
+    // just needs to be unique.
+    const outputId = `out-${Date.now()}`;
+    let row;
+    try {
+      row = db.createSrtOutput({
+        outputId, outputName, sourceStreamId, mode, listenPort, remoteHost, remotePort, latencyMs, enabled,
+        passphrase, pbkeylen, srtStreamId,
+      });
+    } catch (err) {
+      console.error('[SrtOutput] Failed to create SRT output:', err);
+      return res.status(500).json({ error: err.message });
+    }
+    if (row.enabled) {
+      try {
+        await ms.startSrtOutput(row);
+      } catch (err) {
+        return res.status(500).json({ error: `Created but failed to start: ${err.message}`, ...withSrtOutputStatus(row) });
+      }
+    }
+    res.status(201).json(withSrtOutputStatus(row));
+  });
+
+  app.put('/api/srt-outputs/:id', srtAuth, async (req, res) => {
+    const id = parseInt(req.params.id);
+    const {
+      outputName, sourceStreamId, mode, listenPort, remoteHost, remotePort, latencyMs,
+      passphrase, pbkeylen, srtStreamId,
+    } = req.body;
+    if (mode && !['listener', 'caller'].includes(mode)) return res.status(400).json({ error: 'Invalid mode' });
+    if (sourceStreamId !== undefined && sourceStreamId !== null && !validSourceStreamId(sourceStreamId)) {
+      return res.status(400).json({ error: `No existe ning\u00fan stream activo con id "${sourceStreamId}"` });
+    }
+    if (listenPort !== undefined && listenPort !== null && !validListenPort(listenPort)) {
+      return res.status(400).json({
+        error: `listenPort must be between ${SRT_LISTEN_MIN_PORT} and ${SRT_LISTEN_MAX_PORT}`,
+      });
+    }
+    try {
+      validatePassphrase(passphrase);
+      validateSrtStreamId(srtStreamId);
+    } catch (err) {
+      return res.status(400).json({ error: err.message });
+    }
+    const row = db.updateSrtOutput(id, {
+      outputName, sourceStreamId, mode, listenPort, remoteHost, remotePort, latencyMs,
+      passphrase, pbkeylen, srtStreamId,
+    });
+    if (!row) return res.status(404).json({ error: 'SRT output not found' });
+    // Restart against the new config (including a changed sourceStreamId) if
+    // it was already running -- startSrtOutput() is itself idempotent.
+    if (srtOutputManager.isRunning(row.output_id)) {
+      try {
+        await ms.startSrtOutput(row);
+      } catch (err) {
+        return res.status(500).json({ error: `Updated but failed to restart: ${err.message}`, ...withSrtOutputStatus(row) });
+      }
+    }
+    res.json(withSrtOutputStatus(row));
+  });
+
+  app.delete('/api/srt-outputs/:id', srtAuth, (req, res) => {
+    const id = parseInt(req.params.id);
+    const row = db.getSrtOutputById(id);
+    if (!row) return res.status(404).json({ error: 'SRT output not found' });
+    ms.stopSrtOutput(row.output_id);
+    db.deleteSrtOutput(id);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/srt-outputs/:id/start', srtAuth, async (req, res) => {
+    const id = parseInt(req.params.id);
+    const row = db.setSrtOutputEnabled(id, true);
+    if (!row) return res.status(404).json({ error: 'SRT output not found' });
+    try {
+      await ms.startSrtOutput(row);
+    } catch (err) {
+      return res.status(500).json({ error: err.message, ...withSrtOutputStatus(row) });
+    }
+    res.json(withSrtOutputStatus(row));
+  });
+
+  app.post('/api/srt-outputs/:id/stop', srtAuth, (req, res) => {
+    const id = parseInt(req.params.id);
+    const row = db.setSrtOutputEnabled(id, false);
+    if (!row) return res.status(404).json({ error: 'SRT output not found' });
+    ms.stopSrtOutput(row.output_id);
+    res.json(withSrtOutputStatus(row));
   });
 
   // ── QC Editorial: sessions + incidents + reports + QC user management ──
@@ -671,7 +1088,14 @@ async function main() {
   });
 
   // Reset endpoint (admin/superadmin only)
-  app.post('/api/reset', adminAuth, (req, res) => {
+  app.post('/api/reset', adminAuth, async (req, res) => {
+    // srtIngestManager's own sessions (gst-launch processes) have no idea
+    // ms.resetAll() below is about to force-close their Producers out from
+    // under them -- stop them cleanly first, then immediately restart
+    // whichever ones are still marked enabled (same rows main() auto-starts
+    // on a real backend boot), so "Reset Server" doesn't silently require a
+    // separate manual action to bring persistent contribution feeds back.
+    srtIngestManager.stopAll();
     ms.resetAll();
     // BUGFIX: ms.resetAll() only knows about mediasoup-level resources -- it
     // never cleared signaling.js's own channelOwners "who owns which
@@ -680,6 +1104,28 @@ async function main() {
     // to republish without restarting the whole backend process). See
     // resetSignaling's docs in ws/signaling.js.
     resetSignaling();
+    for (const row of db.getEnabledSrtInputs()) {
+      try {
+        await srtIngestManager.startInput(row);
+        if (row.program_audio_mix_enabled) await ms.setProgramAudioMixEnabled(row.stream_id, true);
+      } catch (err) {
+        console.error(`[SrtIngest] Failed to restart "${row.stream_name}" after reset (id=${row.id}): ${err.message}`);
+      }
+    }
+    // Same "bring persistent feeds back automatically" treatment for SRT
+    // program outputs as the loop above -- ms.resetAll() just force-closed
+    // every Producer, so any output still running got torn down along with
+    // it. Safe even though the source stream isn't republished yet: this
+    // only re-registers the desired state (srtOutputsWanted); the actual
+    // gst-launch pipeline comes up for real once publishStream()'s own
+    // auto-restart hook fires for that source.
+    for (const row of db.getEnabledSrtOutputs()) {
+      try {
+        await ms.startSrtOutput(row);
+      } catch (err) {
+        console.error(`[SrtOutput] Failed to restart "${row.output_name}" after reset (id=${row.id}): ${err.message}`);
+      }
+    }
     res.json({ ok: true, message: 'All streams and connections reset' });
   });
 
