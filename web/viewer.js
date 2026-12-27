@@ -1663,55 +1663,115 @@ setInterval(() => {
 
 const PGM_MAX_SLOTS = 3;
 
-// Per-stream PGM slot rows: user (or "Libre"), a volume slider (setPgmVolume),
-// a segmented VU meter fed by the 'pgmLevels' push (see handleMessage), and a
+// Converts a linear volume multiplier (0..2, see setPgmVolume/setAmbientVolume
+// -- 1.0 = unity gain, matches the <input type=range min=0 max=200> below) to
+// a dB readout string, same convention as a real mixing console's channel
+// strip (0.0 dB at unity, negative below, positive above, -\u221e at zero)
+// instead of a raw 0-200% number.
+function volumeToDbLabel(volume) {
+  if (!(volume > 0)) return '-\u221e dB';
+  const db = 20 * Math.log10(volume);
+  return `${db >= 0 ? '+' : ''}${db.toFixed(1)} dB`;
+}
+
+// Live-updates a channel strip's dB readout as its fader moves, called from
+// the slider's own oninput (see renderPgmSlots) right before the actual
+// setPgmVolume/setAmbientVolume network call -- avoids waiting for the next
+// full re-render (which is also suspended mid-drag, see adminPanelHoldStart)
+// just to reflect the number the admin is actively dragging towards.
+function updateChannelDb(inputEl) {
+  const dbEl = inputEl.closest('.channel-strip')?.querySelector('.channel-strip-db');
+  if (dbEl) dbEl.textContent = volumeToDbLabel(inputEl.value / 100);
+}
+
+// Renders ONE mixing-console-style channel strip: a status badge (Libre/
+// Activo/Hablando), name, dB readout, vertical fader + narrow VU meter side
+// by side (same rotated-<input> technique as .fader-vertical-wrap elsewhere
+// in this file), and an optional button at the bottom (push-to-talk for a
+// PGM slot, omitted for Ambiente). Shared by both renderPgmSlots' 3 PGM
+// slots and its 1 Ambiente strip below, so all 4 sit side by side in the
+// same .channel-strip-row with an identical look.
+function renderChannelStrip({ label, title, volume, vuId, vuTitle, disabled, statusLabel, statusClass, onFaderInput, faderTitle, button }) {
+  const volumePct = Math.round(volume * 100);
+  return `
+    <div class="channel-strip">
+      <span class="channel-strip-status ${statusClass}">${statusLabel}</span>
+      <span class="channel-strip-label" title="${title ?? label}">${label}</span>
+      <span class="channel-strip-db">${disabled ? '--' : volumeToDbLabel(volume)}</span>
+      <div class="channel-strip-fader-row">
+        <div class="fader-vertical-wrap channel-strip-fader-wrap">
+          <input type="range" min="0" max="200" value="${volumePct}" ${disabled ? 'disabled' : ''}
+            onmousedown="adminPanelHoldStart()" onmouseup="adminPanelHoldEnd()"
+            ontouchstart="adminPanelHoldStart()" ontouchend="adminPanelHoldEnd()"
+            oninput="updateChannelDb(this); ${onFaderInput}" aria-label="Volumen de ${label}" title="${faderTitle ?? 'Volumen'}">
+        </div>
+        <div id="${vuId}" class="admin-vu-meter-vertical" title="${vuTitle ?? `Nivel de ${label}`}"></div>
+      </div>
+      ${button ?? ''}
+    </div>`;
+}
+
+// Per-stream mixer row: one compact vertical channel strip per PGM slot
+// (user or "Libre", a volume fader driving setPgmVolume, a segmented VU
+// meter fed by the 'pgmLevels' push -- see handleMessage -- and a
 // push-to-talk button letting the admin speak PRIVATELY to that one
-// commentator (see startAdminTalk/stopAdminTalk) -- separate from, and NOT a
-// substitute for, the admin's own regular Talkback-to-publisher button.
+// commentator, see startAdminTalk/stopAdminTalk) PLUS one more for Ambiente
+// (setAmbientVolume, see its own comment) -- all side by side in a single
+// row, mixing-console style, instead of one full-width row per commentator.
 function renderPgmSlots(s) {
   const slots = s.pgmSlots || new Array(PGM_MAX_SLOTS).fill(null);
   const anyActive = slots.some(Boolean);
-  const rows = slots.map((slot, i) => {
+  const pgmStrips = slots.map((slot, i) => {
     const label = slot ? (slot.user || 'Hablante') : 'Libre';
-    const volumePct = Math.round((slot ? (slot.volume ?? 1) : 1) * 100);
-    const vuId = `pgm-vu-${s.streamId}-${i}`;
+    const volume = slot ? (slot.volume ?? 1) : 1;
     const talkHandlers = slot
       ? `onmousedown="adminPanelHoldStart(); startAdminTalk('${s.streamId}', ${i})" ` +
         `onmouseup="adminPanelHoldEnd(); stopAdminTalk()" onmouseleave="adminPanelHoldEnd(); stopAdminTalk()" ` +
         `ontouchstart="event.preventDefault(); adminPanelHoldStart(); startAdminTalk('${s.streamId}', ${i})" ` +
         `ontouchend="event.preventDefault(); adminPanelHoldEnd(); stopAdminTalk()"`
       : '';
-    // Per-commentator Talkback LED: lit only when THIS slot's occupant
-    // (matched by peerId, not by display name -- names can repeat/be blank)
-    // is the one currently, actively speaking on Talkback (see
+    // Per-commentator Talkback status: shown as "Hablando" on the status
+    // badge itself (instead of a separate LED dot) only when THIS slot's
+    // occupant (matched by peerId, not display name -- names can repeat/be
+    // blank) is the one currently, actively speaking on Talkback (see
     // talkbackActive/talkbackPeerId in getActiveStreams) -- not just "has it
     // open" (stays true, paused, for their whole session).
     const talkbackLit = !!(slot && s.talkbackActive && slot.peerId && slot.peerId === s.talkbackPeerId);
-    const talkbackDot = slot
-      ? `<span class="talkback-led ${talkbackLit ? 'lit' : ''}" title="${talkbackLit ? 'Hablando por Talkback' : 'Talkback inactivo'}"></span>`
-      : '';
-    return `
-    <div class="admin-pgm-slot">
-      <span style="width:56px; color:var(--color-text-muted);">Slot ${i + 1}</span>
-      <span style="flex:1; display:flex; align-items:center; gap:var(--space-sm); ${slot ? '' : 'color:var(--color-text-muted); font-style:italic;'}">${talkbackDot}${label}</span>
-      <div id="${vuId}" class="admin-vu-meter" title="Nivel PGM"></div>
-      <input type="range" min="0" max="200" value="${volumePct}" ${slot ? '' : 'disabled'}
-        onmousedown="adminPanelHoldStart()" onmouseup="adminPanelHoldEnd()"
-        ontouchstart="adminPanelHoldStart()" ontouchend="adminPanelHoldEnd()"
-        oninput="setPgmVolume('${s.streamId}', ${i}, this.value/100)" aria-label="Volumen PGM" title="Volumen">
-      <button type="button" class="btn-admin-talk" ${slot ? '' : 'disabled'} ${talkHandlers}
-        title="Hablar en privado con este comentarista (mantener presionado)">Hablar</button>
-    </div>`;
+    const statusLabel = !slot ? 'Libre' : (talkbackLit ? 'Hablando' : 'Activo');
+    const statusClass = !slot ? '' : (talkbackLit ? 'channel-strip-status-talk' : 'channel-strip-status-active');
+    return renderChannelStrip({
+      label, title: `Slot ${i + 1}: ${label}`, volume, disabled: !slot,
+      vuId: `pgm-vu-${s.streamId}-${i}`, vuTitle: 'Nivel PGM',
+      statusLabel, statusClass,
+      onFaderInput: `setPgmVolume('${s.streamId}', ${i}, this.value/100)`,
+      button: `<button type="button" class="btn-admin-talk channel-strip-btn" ${slot ? '' : 'disabled'} ${talkHandlers}
+        aria-label="Hablar en privado con ${label}" title="Hablar en privado con este comentarista (mantener presionado)">\ud83c\udf99</button>`,
+    });
   }).join('');
+  // Ambient-vs-PGM balance in the server-side program mix (see
+  // mediasoup-manager.js/program-audio-mixer.js/.py's "volume" element on the
+  // ambient branch) -- only actually audible while "Mezclar PGM" is on for
+  // this stream (s.programAudioMixEnabled), same as a PGM slot's own fader
+  // being disabled while that slot is empty. No talk button -- there's no
+  // one to talk to on this channel.
+  const ambientStrip = renderChannelStrip({
+    label: 'Ambiente', volume: s.ambientVolume ?? 1, disabled: !s.programAudioMixEnabled,
+    vuId: `ambient-vu-${s.streamId}`, vuTitle: 'Nivel de audio ambiente (antes de mezclar PGM)',
+    statusLabel: s.programAudioMixEnabled ? 'Activo' : 'Inactivo',
+    statusClass: s.programAudioMixEnabled ? 'channel-strip-status-active' : '',
+    onFaderInput: `setAmbientVolume('${s.streamId}', this.value/100)`,
+    faderTitle: s.programAudioMixEnabled ? 'Volumen de ambiente en la mezcla' : 'Activ\u00e1 \"Mezclar PGM\" para que este control tenga efecto',
+  });
   // Whole-group "incoming call" box (see .admin-pgm-slots.talkback-active):
   // lit whenever ANYONE is actively on Talkback for this stream, on top of
-  // the per-slot LED that already pinpoints exactly who.
+  // each PGM strip's own "Hablando" status badge that already pinpoints
+  // exactly who.
   const callActive = s.talkbackActive ? ' talkback-active' : '';
-  // "Hablar a los 3": same push-to-talk mechanism as the per-slot "Hablar"
-  // button (startAdminTalk/stopAdminTalk), just targeting slot='all' so the
-  // server fans the admin's mic out to EVERY currently active PGM speaker on
-  // this stream at once (see produceAdminTalk). Disabled when nobody's on
-  // PGM -- nothing to talk to.
+  // "Hablar a los 3": same push-to-talk mechanism as each strip's own
+  // "\ud83c\udf99" button (startAdminTalk/stopAdminTalk), just targeting slot='all' so
+  // the server fans the admin's mic out to EVERY currently active PGM
+  // speaker on this stream at once (see produceAdminTalk). Disabled when
+  // nobody's on PGM -- nothing to talk to.
   const talkAllHandlers = anyActive
     ? `onmousedown="adminPanelHoldStart(); startAdminTalk('${s.streamId}', 'all')" ` +
       `onmouseup="adminPanelHoldEnd(); stopAdminTalk()" onmouseleave="adminPanelHoldEnd(); stopAdminTalk()" ` +
@@ -1723,7 +1783,7 @@ function renderPgmSlots(s) {
       <button type="button" class="btn-admin-talk-all" ${anyActive ? '' : 'disabled'} ${talkAllHandlers}
         title="Hablar a los 3 comentaristas a la vez (mantener presionado)">Hablar a los 3</button>
     </div>
-    ${rows}
+    <div class="channel-strip-row">${pgmStrips}${ambientStrip}</div>
   </div>`;
 }
 
@@ -1857,32 +1917,11 @@ function renderAdminStreamsList() {
         <button type="button" class="btn-srt-mix ${s.programAudioMixEnabled ? 'active' : ''}" onclick="toggleProgramAudioMix('${s.streamId}', ${!s.programAudioMixEnabled})"
           style="font-size:var(--text-sm); padding:var(--space-xs) var(--space-md);"
           title="Mezclar el PGM de los comentaristas con el audio ambiente en la se\u00f1al de programa">${s.programAudioMixEnabled ? '\ud83c\udf9a Mezclando PGM' : '\ud83c\udf9a Mezclar PGM'}</button>` : '';
-    // Ambient audio level meter (see srt-ingest-manager.js's GStreamer
-    // `level` element / mediasoup-manager.js's reportAmbientLevel, relayed
-    // as the 'ambientLevel' WS push, see handleMessage) -- same
-    // segmented-LED look as the per-slot PGM meters (renderPgmSlots), just a
-    // single meter for the stream's plain/pre-mix audio source. The fader
-    // next to it adjusts that SAME ambient signal's gain within the
-    // server-side program mix (see setAmbientVolume) -- separate from each
-    // commentator's own per-slot volume (renderPgmSlots) -- and is only
-    // actually audible while "Mezclar PGM" is on for this stream, same as a
-    // PGM slot's own volume slider is disabled when that slot is empty.
-    const ambientMeter = canManage ? `
-        <span style="display:flex; align-items:center; gap:var(--space-xs); font-size:var(--text-sm); color:var(--color-text-muted);" title="Nivel de audio ambiente (antes de mezclar PGM)">
-          Ambiente
-          <div id="ambient-vu-${s.streamId}" class="admin-vu-meter"></div>
-          <input type="range" min="0" max="200" value="${Math.round((s.ambientVolume ?? 1) * 100)}" ${s.programAudioMixEnabled ? '' : 'disabled'}
-            style="width:96px;"
-            onmousedown="adminPanelHoldStart()" onmouseup="adminPanelHoldEnd()"
-            ontouchstart="adminPanelHoldStart()" ontouchend="adminPanelHoldEnd()"
-            oninput="setAmbientVolume('${s.streamId}', this.value/100)" aria-label="Volumen de ambiente"
-            title="${s.programAudioMixEnabled ? 'Volumen de ambiente en la mezcla' : 'Activ\u00e1 \"Mezclar PGM\" para que este control tenga efecto'}">
-        </span>` : '';
     return `
     <div style="padding:var(--space-sm); border-bottom:1px solid var(--color-border);">
       <div style="display:flex; align-items:center; gap:var(--space-md);">
         <span style="flex:1; font-weight:var(--font-weight-bold);">${label}</span>${manageControls}
-        ${linkButtons}${hlsLinkButton}${mixButton}${ambientMeter}${forceStopBtn}
+        ${linkButtons}${hlsLinkButton}${mixButton}${forceStopBtn}
       </div>
       ${canManage ? renderTalkbackStatus(s) : ''}
       ${canManage ? renderPgmSlots(s) : ''}

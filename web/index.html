@@ -86,19 +86,29 @@
     #return-audio-controls { display: none; align-items: center; gap: var(--space-sm); }
     #return-audio-controls.return-audio-fs { position: absolute; bottom: max(var(--space-lg), env(safe-area-inset-bottom)); right: max(var(--space-lg), env(safe-area-inset-right)); left: auto; z-index: 2; background: var(--color-well); padding: var(--space-sm) var(--space-md); border-radius: var(--radius-md); }
     .btn-return-audio { font-size: var(--text-base); font-weight: var(--font-weight-bold); user-select: none; -webkit-user-select: none; touch-action: none; }
-    .admin-vu-meter { display: flex; flex-direction: row; gap: 1px; width: 160px; min-width: 0; height: var(--space-xl); background: var(--color-well); border-radius: var(--radius-sm); padding: var(--space-2xs); }
     .admin-pgm-slots { margin: var(--space-md) 0; padding: var(--space-sm) var(--space-md); border-left: var(--space-2xs) solid var(--color-border-strong); border-radius: var(--radius-sm); }
     .admin-pgm-slots.talkback-active { border-left-color: var(--color-success); }
-    .admin-pgm-slot { display: grid; grid-template-columns: 56px minmax(100px, 1fr) minmax(64px, 160px) minmax(100px, 2fr) auto; align-items: center; gap: var(--space-md); padding: var(--space-sm) 0; font-size: var(--text-sm); }
-    .admin-pgm-slot > span { min-width: 0; overflow-wrap: anywhere; }
-    .admin-pgm-slot input[type=range] { width: 100%; min-width: 0; height: var(--space-xs); appearance: none; background: var(--color-border-strong); border-radius: var(--radius-sm); }
-    .admin-pgm-slot input[type=range]:disabled { opacity: 0.5; }
     .btn-pgm-listen, .btn-admin-talk, .btn-admin-talk-all { font-size: var(--text-sm); white-space: nowrap; }
     .btn-admin-talk, .btn-admin-talk-all { user-select: none; -webkit-user-select: none; touch-action: none; }
     .btn-admin-talk:active:not(:disabled), .btn-admin-talk-all:active:not(:disabled) { background: var(--color-select-subtle); border-color: var(--color-select); }
     .btn-admin-talk-all { border-color: var(--color-border-strong); }
-    .talkback-led { width: var(--space-sm); height: var(--space-sm); border-radius: var(--radius-full); flex-shrink: 0; display: inline-block; background: var(--color-border-strong); }
-    .talkback-led.lit { background: var(--color-success); }
+    /* Mixing-console-style channel strip (PGM slots + Ambiente, see
+       renderPgmSlots in viewer.js): a compact vertical fader + VU meter +
+       dB readout per channel, several side by side in one row (same idea
+       as a hardware mixer's channel strips) instead of one full-width
+       horizontal row per commentator. */
+    .channel-strip-row { display: flex; flex-wrap: wrap; gap: var(--space-sm); margin-top: var(--space-sm); }
+    .channel-strip { display: flex; flex-direction: column; align-items: center; gap: var(--space-xs); width: 76px; flex: 0 0 auto; background: var(--color-well); border: 1px solid var(--color-border); border-radius: var(--radius-md); padding: var(--space-sm) var(--space-2xs); }
+    .channel-strip-status { font-size: var(--text-xs); font-weight: var(--font-weight-bold); text-transform: uppercase; letter-spacing: 0.02em; padding: 1px var(--space-xs); border-radius: var(--radius-sm); white-space: nowrap; background: var(--color-surface-raised); color: var(--color-text-muted); }
+    .channel-strip-status-active { background: var(--color-success-subtle); color: var(--color-success); }
+    .channel-strip-status-talk { background: var(--color-danger-subtle); color: var(--color-danger); }
+    .channel-strip-label { font-size: var(--text-xs); font-weight: var(--font-weight-medium); text-align: center; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .channel-strip-db { font-family: var(--font-mono); font-size: var(--text-xs); color: var(--color-text-muted); font-variant-numeric: tabular-nums; }
+    .channel-strip-fader-row { display: flex; align-items: center; gap: var(--space-2xs); height: 150px; }
+    .channel-strip-fader-wrap.fader-vertical-wrap { width: var(--space-2xl); height: 150px; }
+    .channel-strip-fader-wrap.fader-vertical-wrap input[type=range] { width: 140px; }
+    .admin-vu-meter-vertical { width: var(--space-sm); height: 150px; flex-shrink: 0; background: var(--color-bg); border-radius: var(--radius-sm); display: flex; flex-direction: column-reverse; gap: 1px; padding: var(--space-2xs); }
+    .channel-strip-btn { width: 100%; padding: var(--space-2xs); font-size: var(--text-base); min-height: 28px; line-height: 1; }
     .no-streams { text-align: center; padding: calc(var(--space-2xl) * 2) var(--space-lg); color: var(--color-text-muted); background: var(--color-surface); border: 1px dashed var(--color-border-strong); border-radius: var(--radius-md); }
     #mute-hint { display: flex; align-items: center; justify-content: center; width: 44px; height: 44px; margin: 0 auto; font-size: 0; color: var(--color-text); cursor: pointer; border-radius: var(--radius-md); background: var(--color-surface); }
     #mute-hint::before { content: ''; width: var(--space-xl); height: var(--space-xl); background: currentColor; mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M3 9v6h4l5 4V5L7 9H3zm12-1 5 8m0-8-5 8' fill='none' stroke='currentColor' stroke-width='2' stroke-linejoin='round'/%3E%3C/svg%3E") center / contain no-repeat; }
@@ -163,11 +173,7 @@
       #btn-qc-link { margin-left: 0; }
       .container { padding: 0 var(--space-lg); margin-top: var(--space-lg); }
       #admin-panel > div { padding: var(--space-lg); }
-      .admin-pgm-slot { grid-template-columns: 56px minmax(0, 1fr) auto; gap: var(--space-sm); }
-      .admin-pgm-slot .admin-vu-meter { grid-column: 2; grid-row: 2; width: 100%; }
-      .admin-pgm-slot input[type=range] { grid-column: 2; grid-row: 3; margin: var(--space-sm) 0; }
-      .admin-pgm-slot .btn-admin-talk { grid-column: 3; grid-row: 2 / 4; }
-      .admin-pgm-slot > span:nth-child(2) { grid-column: 2 / 4; }
+      .channel-strip { width: 64px; }
       #video-controls-bar .overlay-left, .controls-bar-right { width: 100%; }
       #video-controls-bar .name { width: 100%; }
       #display-name-input { width: 112px; }
@@ -423,6 +429,6 @@
   </div><!-- /main-screen -->
 
   <script src="mediasoup-client.min.js?v=45"></script>
-  <script src="viewer.js?v=46"></script>
+  <script src="viewer.js?v=47"></script>
 </body>
 </html>
