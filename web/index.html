@@ -109,6 +109,20 @@
     .channel-strip-fader-wrap.fader-vertical-wrap input[type=range] { width: 140px; }
     .admin-vu-meter-vertical { width: var(--space-sm); height: 150px; flex-shrink: 0; background: var(--color-bg); border-radius: var(--radius-sm); display: flex; flex-direction: column-reverse; gap: 1px; padding: var(--space-2xs); }
     .channel-strip-btn { width: 100%; padding: var(--space-2xs); font-size: var(--text-base); min-height: 28px; line-height: 1; }
+    /* Below the fader row (renderPgmSlots): "Hablar a los 3" on the left,
+       the "Escuchar PGM"/"Escuchar Programa" icon buttons pinned bottom-right. */
+    .channel-strip-footer { display: flex; justify-content: space-between; align-items: center; gap: var(--space-sm); margin-top: var(--space-sm); flex-wrap: wrap; }
+    .btn-pgm-listen-icon { font-size: var(--text-lg); padding: var(--space-2xs) var(--space-sm); min-height: 36px; line-height: 1; position: relative; }
+    /* Connected/listening state needs to read clearly at a glance from across
+       a control room, not just a faint tinted border (see the generic
+       .btn-pgm-listen.active rule above) -- a solid filled pill plus a small
+       pulsing "live" dot in the corner. */
+    .btn-pgm-listen-icon.active { background: var(--color-select); border-color: var(--color-select); color: #fff; box-shadow: 0 0 0 3px var(--color-select-subtle); }
+    .btn-pgm-listen-icon.active::after {
+      content: ''; position: absolute; top: -4px; right: -4px; width: 10px; height: 10px; border-radius: 50%;
+      background: var(--color-success); border: 2px solid var(--color-surface); animation: pgm-listen-pulse 1.4s ease-in-out infinite;
+    }
+    @keyframes pgm-listen-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.55; transform: scale(1.25); } }
     .no-streams { text-align: center; padding: calc(var(--space-2xl) * 2) var(--space-lg); color: var(--color-text-muted); background: var(--color-surface); border: 1px dashed var(--color-border-strong); border-radius: var(--radius-md); }
     #mute-hint { display: flex; align-items: center; justify-content: center; width: 44px; height: 44px; margin: 0 auto; font-size: 0; color: var(--color-text); cursor: pointer; border-radius: var(--radius-md); background: var(--color-surface); }
     #mute-hint::before { content: ''; width: var(--space-xl); height: var(--space-xl); background: currentColor; mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M3 9v6h4l5 4V5L7 9H3zm12-1 5 8m0-8-5 8' fill='none' stroke='currentColor' stroke-width='2' stroke-linejoin='round'/%3E%3C/svg%3E") center / contain no-repeat; }
@@ -154,9 +168,23 @@
     #add-srt-output-form input, #add-srt-output-form select { max-width: calc(100% - var(--space-sm)); }
     #srt-outputs-list > div { flex-wrap: wrap; }
     .btn-srt-mix.active { background: var(--color-select-subtle); border-color: var(--color-select); color: var(--color-text); }
-    #admin-stream-list > div { padding: var(--space-lg) 0 !important; }
-    #admin-stream-list > div > div:first-child { flex-wrap: wrap; gap: var(--space-sm) !important; }
-    #admin-stream-list > div > div:first-child > span:first-child { min-width: 160px; font-size: var(--text-md); overflow-wrap: anywhere; }
+    /* Each stream gets its own boxed "card" instead of a full-width row, laid
+       out in a responsive grid so 2/3/4 fit per line depending on the admin
+       panel's current width (see the six-point layout request this
+       implements). */
+    #admin-stream-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(460px, 1fr)); gap: var(--space-md); }
+    .stream-card { background: var(--color-well); border: 1px solid var(--color-border); border-radius: var(--radius-md); padding: var(--space-md); }
+    .stream-card-title { font-weight: var(--font-weight-bold); font-size: var(--text-md); overflow-wrap: anywhere; margin-bottom: var(--space-sm); }
+    /* "Encima de los faders": guest link + HLS link buttons. */
+    .stream-card-links-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-sm); margin-bottom: var(--space-sm); }
+    .stream-card-mixer-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--space-md); }
+    .stream-card-mixer-main { flex: 1; min-width: 280px; }
+    /* "A la derecha de los faders, en columna": invitados conectados + forzar
+       cierre. */
+    .stream-card-side-column { display: flex; flex-direction: column; gap: var(--space-xs); width: 130px; flex-shrink: 0; }
+    .stream-card-guests-label { font-size: var(--text-xs); color: var(--color-text-muted); }
+    .btn-disconnect-guest { background: var(--color-danger-subtle); color: var(--color-danger-hover); font-size: var(--text-sm); padding: var(--space-2xs) var(--space-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .stream-card-force-stop { background: var(--color-danger-subtle); color: var(--color-danger-hover); font-size: var(--text-sm); margin-top: auto; }
     .link-status:empty, .hls-link-status:empty { min-width: 0 !important; }
     .link-status, .hls-link-status { overflow-wrap: anywhere; }
     @media (max-width: 1100px) {
@@ -174,6 +202,10 @@
       .container { padding: 0 var(--space-lg); margin-top: var(--space-lg); }
       #admin-panel > div { padding: var(--space-lg); }
       .channel-strip { width: 64px; }
+      #admin-stream-list { grid-template-columns: 1fr; }
+      .stream-card-mixer-row { flex-direction: column; }
+      .stream-card-side-column { width: 100%; flex-direction: row; flex-wrap: wrap; }
+      .stream-card-force-stop { margin-top: 0; }
       #video-controls-bar .overlay-left, .controls-bar-right { width: 100%; }
       #video-controls-bar .name { width: 100%; }
       #display-name-input { width: 112px; }
@@ -429,6 +461,6 @@
   </div><!-- /main-screen -->
 
   <script src="mediasoup-client.min.js?v=45"></script>
-  <script src="viewer.js?v=47"></script>
+  <script src="viewer.js?v=51"></script>
 </body>
 </html>

@@ -1,6 +1,7 @@
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const ms = require('../services/mediasoup-manager');
+const db = require('../services/database');
 
 const clients = new Map(); // peerId -> { ws, role, user, streamOnly }
 let peerSeq = 0;
@@ -450,6 +451,20 @@ async function handleMessage(ws, msg, jwtSecret, getPeer, setPeer) {
       break;
     }
 
+    case 'consumeProgramAudio': {
+      // Admin "Escuchar Programa": listen to the REAL final program audio
+      // Producer for a stream (ambient, or ambient+PGM mixed -- whatever
+      // stream.audioProducer currently is), exactly what SRT/HLS/every
+      // viewer actually receives. Same canManageStream gating as the rest
+      // of the admin-only monitoring features (PGM volume, admin talk,
+      // Talkback listen) -- deliberately NOT available via a guest link.
+      if (!peerId) throw new Error('Not authenticated');
+      if (!canManageStream(msg.streamId, peerRole, peerUser)) throw new Error('Permission denied');
+      const result = await ms.consumeProgramAudio(peerId, msg.streamId);
+      send(ws, { type: 'programAudioConsumed', requestId: msg.requestId, ...(result || { empty: true }) });
+      break;
+    }
+
     case 'consumePgmPeer': {
       // PGM "cross-monitor" (a viewer who is themselves an active PGM speaker
       // hearing ANOTHER slot on the same stream) AND admin/publisher PGM
@@ -635,8 +650,34 @@ async function handleMessage(ws, msg, jwtSecret, getPeer, setPeer) {
     case 'subscribe': {
       if (peerStreamOnly && msg.streamId !== peerStreamOnly)
         throw new Error('This link only grants access to one specific stream');
-      const cp = await ms.subscribe(peerId, msg.streamId);
+      // guestLink=true tells ms.subscribe this is a potential PGM speaker (see
+      // its own docs) -- it must get ambient-only main audio, never the
+      // self-inclusive PGM+ambient mix, to avoid hearing their own voice.
+      const cp = await ms.subscribe(peerId, msg.streamId, { guestLink: !!peerStreamOnly });
       send(ws, { type: 'subscribed', requestId: msg.requestId, ...cp });
+      break;
+    }
+
+    case 'subscribeQcPreview': {
+      // QC Editorial's monitor grid (web/qc.js): a LOW bitrate/resolution
+      // HLS rendition instead of the normal full-bitrate WebRTC 'subscribe'
+      // above -- see qc-preview-manager.js's own docs for the rationale.
+      // Gated to the same roles qc.js itself allows logging in as (see its
+      // own doLogin's qcRoles check) plus admin/superadmin, which can also
+      // open the QC app.
+      if (!peerId) throw new Error('Not authenticated');
+      if (!['qc_coordinator', 'qc_supervisor', 'qc_engineer', 'qc_auditor', 'admin', 'superadmin'].includes(peerRole)) {
+        throw new Error('Permission denied');
+      }
+      const result = await ms.subscribeQcPreview(peerId, msg.streamId);
+      send(ws, { type: 'ok', requestId: msg.requestId, ...result });
+      break;
+    }
+
+    case 'unsubscribeQcPreview': {
+      if (!peerId) throw new Error('Not authenticated');
+      ms.unsubscribeQcPreview(peerId, msg.streamId);
+      send(ws, { type: 'ok', requestId: msg.requestId });
       break;
     }
 
@@ -655,6 +696,10 @@ async function handleMessage(ws, msg, jwtSecret, getPeer, setPeer) {
       if (!peerId) throw new Error('Not authenticated');
       if (!canManageStream(msg.streamId, peerRole, peerUser)) throw new Error('Permission denied');
       const result = await ms.setProgramAudioMixEnabled(msg.streamId, !!msg.enabled);
+      // Persist for SRT-origin streams so this setting survives a backend
+      // restart (see db.setSrtInputProgramAudioMixByStreamId's docs) --
+      // no-op for a camera-origin stream, which has no srt_inputs row.
+      db.setSrtInputProgramAudioMixByStreamId(msg.streamId, !!msg.enabled);
       send(ws, { type: 'ok', requestId: msg.requestId, ...result });
       broadcastStreams();
       break;

@@ -69,6 +69,31 @@ function rtpCapsFor(kind, rtpParameters) {
     `payload=${codec.payloadType},clock-rate=${codec.clockRate}`;
 }
 
+// Builds a minimal, explicit RTP capability set containing ONLY `producer`'s
+// own codec, with an EMPTY rtcpFeedback array, instead of handing the
+// Router's full rtpCapabilities to transport.consume() (see
+// srt-output-manager.js's own _plainRtpCapabilities for the full writeup).
+// router.rtpCapabilities advertises RTX + nack/pli/fir for video, which
+// mediasoup would otherwise auto-negotiate onto this Consumer even though
+// gst-launch's own `udpsrc ! rtpjitterbuffer ! ...` has no idea what to do
+// with an RTX-wrapped retransmission (confirmed root cause of a real
+// black-picture/corrupted-video bug in the sibling srt-output-manager.js --
+// same Consumer pattern, so the same latent bug applies here).
+function _plainRtpCapabilities(producer) {
+  const codec = producer.rtpParameters.codecs[0];
+  return {
+    codecs: [{
+      kind: producer.kind,
+      mimeType: codec.mimeType,
+      preferredPayloadType: codec.payloadType,
+      clockRate: codec.clockRate,
+      channels: codec.channels,
+      parameters: codec.parameters,
+      rtcpFeedback: [],
+    }],
+  };
+}
+
 /**
  * Start (or restart, if already running) HLS output for `streamId`.
  * `router` is mediasoup's Router (see mediasoup-manager.js's getRouter()),
@@ -112,7 +137,7 @@ async function startHls(streamId, router, videoProducer, audioProducer, key) {
   await videoTransport.connect({ ip: '127.0.0.1', port: videoPort });
   const videoConsumer = await videoTransport.consume({
     producerId: videoProducer.id,
-    rtpCapabilities: router.rtpCapabilities,
+    rtpCapabilities: _plainRtpCapabilities(videoProducer),
     paused: true,
   });
 
@@ -126,7 +151,7 @@ async function startHls(streamId, router, videoProducer, audioProducer, key) {
     await audioTransport.connect({ ip: '127.0.0.1', port: audioPort });
     audioConsumer = await audioTransport.consume({
       producerId: audioProducer.id,
-      rtpCapabilities: router.rtpCapabilities,
+      rtpCapabilities: _plainRtpCapabilities(audioProducer),
       paused: true,
     });
   }
@@ -150,13 +175,29 @@ async function startHls(streamId, router, videoProducer, audioProducer, key) {
     // single player's startup against our own segment-deletion clock.
     'target-duration=2', 'playlist-length=12', 'max-files=20',
     'udpsrc', `port=${videoPort}`, `caps=${rtpCapsFor('video', videoConsumer.rtpParameters)}`,
-    '!', 'rtpjitterbuffer', '!', 'rtph264depay', '!', 'h264parse', 'config-interval=-1',
+    // `latency=20` (GStreamer's rtpjitterbuffer default is 200ms): this
+    // udpsrc is fed ONLY by a mediasoup PlainTransport on the SAME host
+    // (127.0.0.1) -- no real network jitter to buffer for, see
+    // program-audio-mixer.py/srt-output-manager.js's own writeup of this
+    // exact fix (reduces end-to-end latency and audio/video sync drift).
+    '!', 'rtpjitterbuffer', 'latency=20', '!', 'rtph264depay', '!', 'h264parse', 'config-interval=-1',
+    // `alignment=au` is REQUIRED, not optional, once an audio branch is ALSO
+    // muxing into the same (hlssink2-internal, mpegtsmux-based) sink: without
+    // it, h264parse emits the SPS, PPS, and each slice NAL of one video frame
+    // as SEPARATE buffers, and the muxer (a GstAggregator subclass) only
+    // pulls ONE buffer per sink pad per aggregation cycle -- confirmed in the
+    // field (see srt-output-manager.js's own writeup of this exact bug) to
+    // silently starve ALL real video data while only tiny SPS/PPS fragments
+    // get muxed, every cycle, forever. Forcing alignment=au here makes
+    // h264parse itself merge SPS+PPS+slice into the ONE buffer per frame the
+    // muxer's cycle expects.
+    '!', 'video/x-h264,stream-format=byte-stream,alignment=au',
     '!', 'hlssink.video',
   ];
   if (audioConsumer) {
     gstArgs.push(
       'udpsrc', `port=${audioPort}`, `caps=${rtpCapsFor('audio', audioConsumer.rtpParameters)}`,
-      '!', 'rtpjitterbuffer', '!', 'rtpopusdepay', '!', 'opusdec',
+      '!', 'rtpjitterbuffer', 'latency=20', '!', 'rtpopusdepay', '!', 'opusdec',
       '!', 'audioconvert', '!', 'audioresample',
       '!', 'voaacenc', 'bitrate=128000', '!', 'aacparse',
       '!', 'hlssink.audio',
@@ -179,6 +220,12 @@ async function startHls(streamId, router, videoProducer, audioProducer, key) {
   // RTP packets into a socket nobody is listening on yet.
   await videoConsumer.resume();
   if (audioConsumer) await audioConsumer.resume();
+
+  // Same reasoning as srt-output-manager.js's own requestKeyFrame() call:
+  // this Consumer has no RTCP/PLI feedback path back from gst-launch, so
+  // without an explicit request here h264parse may have no SPS/PPS/IDR to
+  // remux until the publisher's encoder happens to keyframe on its own.
+  await videoConsumer.requestKeyFrame();
 
   console.log(`[HLS] ${streamId}: started (video=${videoPort}${audioPort ? ` audio=${audioPort}` : ''}) -> ${dir}`);
 }

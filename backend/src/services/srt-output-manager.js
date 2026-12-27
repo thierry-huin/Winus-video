@@ -33,6 +33,15 @@ const dgram = require('dgram');
 // outputId -> { process, videoTransport, audioTransport, videoConsumer, audioConsumer }
 const sessions = new Map();
 
+// Reverted: deliberately delaying video here (even up to 820ms) produced no
+// perceptible change at the external decoder, and a live test confirmed
+// video and ambient audio were ALREADY correctly in sync on their own --
+// the delay is isolated to the PGM commentator's own audio branch, which
+// this output never touches directly (see program-audio-mixer.js). Back to
+// the plain loopback-only floor (see the audio branch below for the same
+// rationale) -- no artificial compensation here.
+const VIDEO_SYNC_DELAY_MS = 20;
+
 // Same "bind to port 0, read it, close it" trick as hls-manager.js's own
 // reserveUdpPort() (itself copied from installer/tools/publish.js).
 function reserveUdpPort() {
@@ -81,6 +90,47 @@ function _srtStreamIdArgs(row) {
   return row.srt_streamid ? [`streamid=${row.srt_streamid}`] : [];
 }
 
+// Builds a minimal, explicit RTP capability set containing ONLY `producer`'s
+// own codec (exact mimeType/clockRate/channels/parameters), with an EMPTY
+// rtcpFeedback array, instead of handing the Router's full rtpCapabilities
+// to transport.consume() -- which is what a real WebRTC viewer's own
+// (actually negotiated, browser-reported) capabilities would normally be
+// used for, not a stand-in for "just give me everything".
+//
+// Root cause of a real production bug this fixes: router.rtpCapabilities
+// advertises EVERYTHING the router supports, including RTX + nack/pli/fir
+// feedback for video -- mediasoup auto-negotiated RTX onto this Consumer
+// as a result, even though gst-launch's own `udpsrc ! rtpjitterbuffer !
+// ...` never asked for it and has no idea what to do with it. Confirmed in
+// the field via a one-off debug dump of videoConsumer.rtpParameters: it
+// came back with a SECOND codec entry (`video/rtx`, payloadType 101,
+// apt=100) and nine WebRTC-only header extensions, none of which this
+// pipeline needs. The instant mediasoup saw ANY loss/jitter on the
+// internal loopback relay (even the kernel-buffer overflow from a slow
+// downstream SRT link, see the `queue leaky=downstream` comment above) it
+// started sending RTX-wrapped retransmissions on that second payload type
+// -- which udpsrc's caps (declared for the PRIMARY payload type only)
+// rejected outright as "invalid RTP payload", on top of the original lost
+// packets. Net effect: close to total video loss while audio (mediasoup
+// never auto-adds RTX for Opus) kept flowing fine -- exactly the "SRT
+// connects but only ~130kbps, no picture" symptom. Passing this minimal,
+// RTX-free capability set means mediasoup never negotiates RTX for this
+// Consumer in the first place, so it never has anything to retransmit.
+function _plainRtpCapabilities(producer) {
+  const codec = producer.rtpParameters.codecs[0];
+  return {
+    codecs: [{
+      kind: producer.kind,
+      mimeType: codec.mimeType,
+      preferredPayloadType: codec.payloadType,
+      clockRate: codec.clockRate,
+      channels: codec.channels,
+      parameters: codec.parameters,
+      rtcpFeedback: [],
+    }],
+  };
+}
+
 /**
  * Start (or restart, if already running) SRT output for `outputRow` (a row
  * from db.getSrtOutputs()/getSrtOutputById()). `router` is mediasoup's
@@ -113,7 +163,7 @@ async function startOutput(outputRow, router, videoProducer, audioProducer) {
   await videoTransport.connect({ ip: '127.0.0.1', port: videoPort });
   const videoConsumer = await videoTransport.consume({
     producerId: videoProducer.id,
-    rtpCapabilities: router.rtpCapabilities,
+    rtpCapabilities: _plainRtpCapabilities(videoProducer),
     paused: true,
   });
 
@@ -127,7 +177,7 @@ async function startOutput(outputRow, router, videoProducer, audioProducer) {
     await audioTransport.connect({ ip: '127.0.0.1', port: audioPort });
     audioConsumer = await audioTransport.consume({
       producerId: audioProducer.id,
-      rtpCapabilities: router.rtpCapabilities,
+      rtpCapabilities: _plainRtpCapabilities(audioProducer),
       paused: true,
     });
   }
@@ -139,21 +189,79 @@ async function startOutput(outputRow, router, videoProducer, audioProducer) {
   // later branch can always link back into an earlier-declared one). Unlike
   // hlssink2's named video/audio pads, mpegtsmux only has generic numbered
   // REQUEST pads (`sink_%d`) -- plain `mux.` (no suffix) auto-requests one.
+  // `queue leaky=downstream` right before `mux.` on EACH branch: a plain
+  // gst-launch chain with no queue runs udpsrc's own read loop and srtsink's
+  // network write on the SAME thread, so if the OUTBOUND srtsink write ever
+  // blocks/slows down (congested/bandwidth-limited link to the receiver --
+  // this is a caller connecting out over the public internet, not a
+  // controlled LAN), that backpressure propagates all the way back and
+  // stalls udpsrc's socket reads too. Confirmed in the field: the kernel's
+  // UDP receive buffer for the video port filled up and started dropping
+  // packets by the tens of thousands (`cat /proc/net/udp`'s drops column),
+  // which is what rtpjitterbuffer's "Received invalid RTP payload" warnings
+  // actually were -- not a caps/codec problem, but packets arriving stale/
+  // out-of-order once udpsrc finally got to read a backed-up kernel buffer.
+  // Symptom from the SRT receiver's side: connects fine (TS data IS
+  // flowing) but shows a black picture, since what little video data makes
+  // it through is corrupted. A `queue` runs its OWN streaming thread
+  // (that's the whole point of the element), so inserting one here fully
+  // decouples local RTP intake from the outbound SRT push -- a slow/
+  // congested link now just makes this queue drop ITS OWN old buffers
+  // (bounded to max-size-time below) instead of ever blocking udpsrc.
   const gstArgs = [
     '-e', '-v',
-    'mpegtsmux', 'name=mux',
+    'mpegtsmux', 'name=mux', 'alignment=7',
     '!', 'srtsink', `uri=${_srtUri(outputRow)}`, `latency=${outputRow.latency_ms || 200}`,
     ..._srtStreamIdArgs(outputRow),
     'udpsrc', `port=${videoPort}`, `caps=${rtpCapsFor('video', videoConsumer.rtpParameters)}`,
-    '!', 'rtpjitterbuffer', '!', videoDepay, '!', videoParse, 'config-interval=-1',
+    // `latency=${VIDEO_SYNC_DELAY_MS}` (GStreamer's rtpjitterbuffer default
+    // is 200ms; a bare loopback hop only needs ~20ms, see the audio branch
+    // below and program-audio-mixer.py's own writeup of that fix). Video is
+    // a straight passthrough remux with no transcode, while audio (when
+    // program audio mixing is on) makes a full extra round trip through
+    // program-audio-mixer.py (decode+mix+re-encode) PLUS this output's own
+    // Opus->AAC transcode below -- each step has real algorithmic encoder/
+    // decoder latency that passthrough video simply never pays. Rather than
+    // trying to shave that inherent codec latency down further (diminishing
+    // returns), rtpjitterbuffer is the right, idiomatic place to instead
+    // hold video back by the SAME amount so the two re-align at the muxer --
+    // unlike an `identity ts-offset=...` hack, rtpjitterbuffer's `latency`
+    // is correctly reported through GStreamer's normal latency
+    // query/negotiation, so mpegtsmux downstream knows to actually wait for
+    // it. This only delays THIS output's video -- it never touches the
+    // audio pipeline, any other output, or the stream's live WebRTC/HLS/
+    // clip-recording viewers.
+    '!', 'rtpjitterbuffer', `latency=${VIDEO_SYNC_DELAY_MS}`, '!', videoDepay, '!', videoParse, 'config-interval=-1',
+    // `alignment=au` is REQUIRED here, not optional: without it, h264parse
+    // (with config-interval=-1 above, needed so a decoder joining mid-stream
+    // ever gets SPS/PPS at all) emits the SPS, PPS, and each slice NAL of a
+    // single video frame as SEPARATE buffers instead of one combined
+    // access-unit buffer. mpegtsmux (a GstAggregator subclass) only pulls
+    // ONE buffer per sink pad per aggregation cycle -- with audio ALSO
+    // active on its own sink pad, that cycle rate ends up paced to roughly
+    // audio's own frame rate, so most cycles only ever pick up a lone SPS/
+    // PPS fragment (a few bytes) while the actual slice data for that same
+    // frame sits one buffer behind, perpetually arriving "next cycle" and
+    // never catching up. Net effect, confirmed in the field via per-stage
+    // identity probes: real decodable video was reaching h264parse's output
+    // at full rate (matching mediasoup's own ~5Mbps Consumer stats) but
+    // ZERO buffers ever reached the muxer once audio was also present (a
+    // video-only output on the same source worked perfectly) -- explaining
+    // the "SRT connects, ~135kbps, no picture" symptom exactly: only audio
+    // (whose aacparse output is already one-buffer-per-frame) ever actually
+    // got through. Forcing alignment=au here makes h264parse itself merge
+    // SPS+PPS+slice into the ONE buffer mpegtsmux's cycle expects.
+    '!', `${isHevc ? 'video/x-h265' : 'video/x-h264'},stream-format=byte-stream,alignment=au`,
+    '!', 'queue', 'leaky=downstream', 'max-size-buffers=0', 'max-size-bytes=0', 'max-size-time=1000000000',
     '!', 'mux.',
   ];
   if (audioConsumer) {
     gstArgs.push(
       'udpsrc', `port=${audioPort}`, `caps=${rtpCapsFor('audio', audioConsumer.rtpParameters)}`,
-      '!', 'rtpjitterbuffer', '!', 'rtpopusdepay', '!', 'opusdec',
+      '!', 'rtpjitterbuffer', 'latency=20', '!', 'rtpopusdepay', '!', 'opusdec',
       '!', 'audioconvert', '!', 'audioresample',
       '!', 'voaacenc', 'bitrate=128000', '!', 'aacparse',
+      '!', 'queue', 'leaky=downstream', 'max-size-buffers=0', 'max-size-bytes=0', 'max-size-time=1000000000',
       '!', 'mux.',
     );
   }
@@ -173,6 +281,20 @@ async function startOutput(outputRow, router, videoProducer, audioProducer) {
   // mediasoup pushing the first few RTP packets into a socket nobody is
   // listening on yet.
   await videoConsumer.resume();
+
+  // This Consumer lives on a PlainTransport feeding gst-launch via plain
+  // UDP -- unlike a browser's WebRTC Consumer, there's no RTCP feedback
+  // loop (PLI) flowing back from gst-launch to ask the Producer for a
+  // keyframe. Without this, h264parse/h265parse has nothing decodable to
+  // remux (no SPS/PPS/IDR) until the publisher's own encoder happens to
+  // emit its next keyframe on its own -- which, if the encoder only
+  // keyframes on-demand (e.g. in response to a WebRTC viewer's PLI) rather
+  // than on a short fixed interval, may never happen by itself. Symptom
+  // without this: SRT handshake/connection succeeds (TS data is flowing)
+  // but the decoder shows a permanently black picture. Mirrors what every
+  // WebRTC viewer's own Consumer gets for free via its browser's PLI.
+  await videoConsumer.requestKeyFrame();
+
   if (audioConsumer) await audioConsumer.resume();
 
   console.log(`[SrtOutput] ${outputRow.output_id}: started (${outputRow.mode}) ${_srtUriForLog(outputRow)}` +

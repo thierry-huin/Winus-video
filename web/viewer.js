@@ -79,6 +79,15 @@ const talkbackFromViewerAudioEls = new Map();
 // speaker so there's no "own slot" to skip.
 let pgmListenStreamId = null;
 const pgmListenAudioEls = new Map(); // slot -> { consumer, audioEl }
+// Admin "Escuchar Programa" (see toggleProgramListen): the ONE stream (if
+// any) whose REAL final program audio (stream.audioProducer -- ambient, or
+// ambient+PGM mixed, see consumeProgramAudio server-side) the admin is
+// currently listening to. Deliberately separate state from pgmListenStreamId
+// above (which only ever exposes raw, unmixed per-slot commentator audio) --
+// both can be active for DIFFERENT streams at once, but not for the SAME
+// stream (would just be a confusing double-up of the same commentator audio).
+let programListenStreamId = null;
+let programListenAudioEl = null; // { consumer, audioEl } -- single Producer, not per-slot
 // Guards against the admin panel's periodic full re-render (see
 // renderAdminStreamsList) yanking out from under an in-progress slider drag
 // or held "talk" button press -- replacing those DOM nodes mid-interaction
@@ -181,11 +190,16 @@ let incomingSplitterNode = null;
 let incomingAnalyserL = null;
 let incomingAnalyserR = null;
 
-// ── Audio jitter buffer ──
-// Fixed low-latency target (0ms = minimum) for the incoming audio track
-// only. Lower = less delay but more prone to glitches/dropouts under
-// network jitter; the browser may still buffer more than this internally
-// if it detects real jitter, this is just a target/hint, not a hard cap.
+// ── Audio/video jitter buffer ──
+// Fixed low-latency target (0ms = minimum) for the incoming audio track,
+// always (see applyAudioBufferTarget below) -- lower = less delay but more
+// prone to glitches/dropouts under network jitter; the browser may still
+// buffer more than this internally if it detects real jitter, this is just
+// a target/hint, not a hard cap. A guest-link (commentator) session ALSO
+// gets its VIDEO receiver pinned to this same minimum (see
+// applyAudioBufferTarget's own docs) -- a plain logged-in viewer keeps the
+// browser's normal, smoother/more jitter-tolerant video buffering instead,
+// since nothing they do depends on reacting to it within milliseconds.
 const AUDIO_BUFFER_MS = 0;
 
 // ── LOGIN ──
@@ -252,6 +266,7 @@ function logout() {
   disconnectStream();
   stopAllTalkbackFromViewer();
   stopPgmListen();
+  stopProgramListen();
   if (ws) ws.close();
   showLogin();
 }
@@ -370,6 +385,18 @@ async function handleMessage(msg) {
       if (pgmListenStreamId && !msg.streams.some(s => s.streamId === pgmListenStreamId)) {
         stopPgmListen();
       }
+      // Admin "Escuchar Programa": same stop-if-ended check, PLUS re-consume
+      // if the stream's audioProducer itself just changed (e.g. "Mezclar
+      // PGM" was toggled on/off, or the mix restarted against a new ambient
+      // Producer) -- otherwise the admin would keep hearing a stale, closed
+      // Producer (silence) until manually toggling the button off and on.
+      if (programListenStreamId) {
+        const cur = msg.streams.find(s => s.streamId === programListenStreamId);
+        if (!cur) stopProgramListen();
+        else if (cur.audioProducerId !== (programListenAudioEl?.consumer.producerId || null)) {
+          consumeProgramAudio(programListenStreamId);
+        }
+      }
       if (activeStreamId) {
         const cur = msg.streams.find(s => s.streamId === activeStreamId);
         if (cur && activeConsumer) {
@@ -453,10 +480,11 @@ async function handleMessage(msg) {
       // Talkback on msg.streamId. Only admin/superadmin ever receive this
       // push (see signaling.js), so no role check needed here.
       if (msg.active) {
-        // An incoming call takes priority over passively monitoring PGM --
-        // cut the PGM listen so it doesn't collide/overlap with the caller's
-        // audio in the admin's ears.
+        // An incoming call takes priority over passively monitoring PGM/
+        // Programa -- cut both so they don't collide/overlap with the
+        // caller's audio in the admin's ears.
         stopPgmListen();
+        stopProgramListen();
         consumeTalkbackFromViewer(msg.streamId);
       }
       else stopTalkbackFromViewer(msg.streamId);
@@ -1526,6 +1554,71 @@ function stopPgmListenSlot(slot) {
   pgmListenAudioEls.delete(slot);
 }
 
+// Admin "Escuchar Programa" (monitor-only): toggled per-stream from a button
+// next to "Escuchar PGM" (see renderAdminStreamsList). Unlike "Escuchar PGM"
+// (which fans out to one Consumer per active raw PGM slot, see
+// togglePgmListen above), this is always exactly ONE Consumer -- the
+// stream's REAL final program audio Producer (stream.audioProducer),
+// whatever that currently is. Only one stream at a time, same convention as
+// togglePgmListen.
+async function toggleProgramListen(streamId) {
+  if (programListenStreamId === streamId) { stopProgramListen(); return; }
+  stopProgramListen();
+  programListenStreamId = streamId;
+  renderAdminStreamsList(); // reflect "listening" state on the button right away
+  await consumeProgramAudio(streamId);
+}
+
+function stopProgramListen() {
+  if (!programListenStreamId) return;
+  programListenStreamId = null;
+  if (programListenAudioEl) {
+    try { programListenAudioEl.consumer.close(); } catch (_) {}
+    try { programListenAudioEl.audioEl.pause(); programListenAudioEl.audioEl.srcObject = null; programListenAudioEl.audioEl.remove(); } catch (_) {}
+    programListenAudioEl = null;
+  }
+  renderAdminStreamsList();
+}
+
+// Reuses the 'consumeProgramAudio' request (consumeProgramAudio server-side).
+// Safe to call again for the stream already being monitored (e.g. its
+// audioProducer just changed because "Mezclar PGM" was toggled, see the
+// 'streams' handler's own re-consume-on-producer-change check) -- replaces
+// the existing Consumer/<audio> cleanly. Responds {empty:true} if the stream
+// currently has no audio Producer at all, which just tears down any stale
+// element.
+async function consumeProgramAudio(streamId) {
+  if (programListenStreamId !== streamId || !transport) return;
+  try {
+    const result = await request('consumeProgramAudio', { streamId });
+    if (programListenStreamId !== streamId) return; // switched away while this was in flight
+    if (programListenAudioEl) {
+      try { programListenAudioEl.consumer.close(); } catch (_) {}
+      try { programListenAudioEl.audioEl.pause(); programListenAudioEl.audioEl.srcObject = null; programListenAudioEl.audioEl.remove(); } catch (_) {}
+      programListenAudioEl = null;
+    }
+    if (!result || result.empty) return;
+    const consumer = await transport.consume({
+      id: result.id, producerId: result.producerId,
+      kind: result.kind, rtpParameters: result.rtpParameters,
+    });
+    await request('resumeConsumer', { consumerId: consumer.id });
+    if (programListenStreamId !== streamId) { try { consumer.close(); } catch (_) {} return; }
+    const audioEl = document.createElement('audio');
+    audioEl.autoplay = true;
+    audioEl.style.display = 'none';
+    audioEl.srcObject = new MediaStream([consumer.track]);
+    document.body.appendChild(audioEl);
+    audioEl.play().catch(() => {
+      const retry = () => { audioEl.play().catch(() => {}); document.removeEventListener('click', retry); };
+      document.addEventListener('click', retry);
+    });
+    programListenAudioEl = { consumer, audioEl };
+  } catch (err) {
+    console.error(`No se pudo escuchar el programa del stream ${streamId}:`, err);
+  }
+}
+
 function resetReturnAudio() {
   try { pgmProducer?.close(); } catch (_) {}
   try { talkbackProducer?.close(); } catch (_) {}
@@ -1576,23 +1669,42 @@ document.addEventListener('fullscreenchange', () => {
   }
 });
 
-// ── Audio jitter buffer ──
-// Only affects the incoming audio track's RTCRtpReceiver, not video, so
-// video keeps its normal buffering.
+// ── Audio/video jitter buffer ──
+// Always pins the incoming AUDIO receiver to AUDIO_BUFFER_MS. For a
+// guest-link (commentator) session, ALSO pins the incoming VIDEO receiver
+// to the same minimum -- a commentator's whole job is reacting LIVE to a
+// picture change (a cut, a goal, whatever) by speaking over it, so every ms
+// their OWN browser holds that video back before showing it to them is a ms
+// their reaction (and therefore their voice reaching the program mix) is
+// LATE, stacked on top of everything server-side (PGM mixing, SRT
+// transcode, etc.) -- this was previously left at the browser's normal,
+// more generous default (smoother under real jitter, but higher latency),
+// which is the right tradeoff for a passive logged-in viewer but actively
+// works against a commentator. No effect on a non-guest-link session's
+// video -- smoothness still wins there, since nothing they do depends on
+// reacting to it within milliseconds.
 function applyAudioBufferTarget() {
   const audioConsumer = activeConsumers.find(c => c.track && c.track.kind === 'audio');
-  const receiver = audioConsumer?.rtpReceiver;
+  _setJitterBufferTarget(audioConsumer, AUDIO_BUFFER_MS);
+  if (streamLocked) {
+    const videoConsumer = activeConsumers.find(c => c.track && c.track.kind === 'video');
+    _setJitterBufferTarget(videoConsumer, AUDIO_BUFFER_MS);
+  }
+}
+
+function _setJitterBufferTarget(consumer, ms) {
+  const receiver = consumer?.rtpReceiver;
   if (!receiver) return;
   try {
     if ('jitterBufferTarget' in receiver) {
       // Newer standard API: target buffer in milliseconds.
-      receiver.jitterBufferTarget = AUDIO_BUFFER_MS;
+      receiver.jitterBufferTarget = ms;
     } else if ('playoutDelayHint' in receiver) {
       // Older Chrome API: target delay in seconds.
-      receiver.playoutDelayHint = AUDIO_BUFFER_MS / 1000;
+      receiver.playoutDelayHint = ms / 1000;
     }
   } catch (err) {
-    console.warn('No se pudo ajustar el buffer de audio:', err);
+    console.warn('No se pudo ajustar el buffer de jitter:', err);
   }
 }
 
@@ -1754,6 +1866,14 @@ function renderPgmSlots(s) {
   // this stream (s.programAudioMixEnabled), same as a PGM slot's own fader
   // being disabled while that slot is empty. No talk button -- there's no
   // one to talk to on this channel.
+  // "Mezclar PGM" lives as the Ambiente strip's own bottom button (same slot
+  // each PGM strip uses for its \ud83c\udf99 talk button), directly below the Ambiente
+  // fader it governs -- instead of a separate full-width button up in the
+  // stream header, far from the fader it actually affects.
+  const mixButton = `<button type="button" class="channel-strip-btn btn-srt-mix ${s.programAudioMixEnabled ? 'active' : ''}"
+    onclick="toggleProgramAudioMix('${s.streamId}', ${!s.programAudioMixEnabled})"
+    aria-label="${s.programAudioMixEnabled ? 'Dejar de mezclar PGM' : 'Mezclar PGM'}"
+    title="Mezclar el PGM de los comentaristas con el audio ambiente en la se\u00f1al de programa">\ud83c\udf9a</button>`;
   const ambientStrip = renderChannelStrip({
     label: 'Ambiente', volume: s.ambientVolume ?? 1, disabled: !s.programAudioMixEnabled,
     vuId: `ambient-vu-${s.streamId}`, vuTitle: 'Nivel de audio ambiente (antes de mezclar PGM)',
@@ -1761,6 +1881,7 @@ function renderPgmSlots(s) {
     statusClass: s.programAudioMixEnabled ? 'channel-strip-status-active' : '',
     onFaderInput: `setAmbientVolume('${s.streamId}', this.value/100)`,
     faderTitle: s.programAudioMixEnabled ? 'Volumen de ambiente en la mezcla' : 'Activ\u00e1 \"Mezclar PGM\" para que este control tenga efecto',
+    button: mixButton,
   });
   // Whole-group "incoming call" box (see .admin-pgm-slots.talkback-active):
   // lit whenever ANYONE is actively on Talkback for this stream, on top of
@@ -1778,12 +1899,26 @@ function renderPgmSlots(s) {
       `ontouchstart="event.preventDefault(); adminPanelHoldStart(); startAdminTalk('${s.streamId}', 'all')" ` +
       `ontouchend="event.preventDefault(); adminPanelHoldEnd(); stopAdminTalk()"`
     : '';
+  // Admin/publisher PGM "listen" (monitor-only, see togglePgmListen): now a
+  // compact speaker-icon button pinned bottom-right, right next to "Hablar a
+  // los 3" below the fader row, instead of a separate text button up in the
+  // stream header.
+  const listening = pgmListenStreamId === s.streamId;
+  // "Escuchar Programa": the REAL final program audio (ambiente, o
+  // ambiente+PGM ya mezclados -- ver consumeProgramAudio), a diferencia de
+  // "Escuchar PGM" (solo comentaristas crudos, sin ambiente). Botones
+  // separados, uno al lado del otro, para no confundir cu\u00e1l es cu\u00e1l.
+  const listeningProgram = programListenStreamId === s.streamId;
   return `<div class="admin-pgm-slots${callActive}">
-    <div style="display:flex; justify-content:flex-end; margin-bottom:var(--space-sm);">
+    <div class="channel-strip-row">${pgmStrips}${ambientStrip}</div>
+    <div class="channel-strip-footer">
       <button type="button" class="btn-admin-talk-all" ${anyActive ? '' : 'disabled'} ${talkAllHandlers}
         title="Hablar a los 3 comentaristas a la vez (mantener presionado)">Hablar a los 3</button>
+      <button type="button" class="btn-pgm-listen btn-pgm-listen-icon ${listeningProgram ? 'active' : ''}" onclick="toggleProgramListen('${s.streamId}')"
+        aria-label="${listeningProgram ? 'Dejar de escuchar Programa' : 'Escuchar Programa'}" title="Escuchar el audio final de programa (ambiente + PGM mezclados, lo mismo que sale por SRT)">\ud83d\udd0a</button>
+      <button type="button" class="btn-pgm-listen btn-pgm-listen-icon ${listening ? 'active' : ''}" onclick="togglePgmListen('${s.streamId}')"
+        aria-label="${listening ? 'Dejar de escuchar PGM' : 'Escuchar PGM'}" title="Escuchar solo a los comentaristas (crudo, sin ambiente)">\ud83c\udfa7</button>
     </div>
-    <div class="channel-strip-row">${pgmStrips}${ambientStrip}</div>
   </div>`;
 }
 
@@ -1827,12 +1962,13 @@ function renderTalkbackStatus(s) {
     </div>`;
 }
 
-// Connected guests (see signaling.js's withGuestPeers): one "❌ Desconectar"
-// button per guest-link viewer currently attached to this stream. Labels
-// with whatever displayName they're using in a PGM slot, if they're
-// occupying one (see renderPgmSlots) -- otherwise falls back to a generic
-// "Invitado" since every guest of the same stream shares the same generic
-// peerUser string server-side ("guest:<streamId>").
+// Connected guests (see signaling.js's withGuestPeers): one "✖" disconnect
+// button per guest-link viewer currently attached to this stream, stacked
+// in the stream card's side column (see renderAdminStreamsList) alongside
+// "Forzar cierre". Labels with whatever displayName they're using in a PGM
+// slot, if they're occupying one (see renderPgmSlots) -- otherwise falls
+// back to a generic "Invitado" since every guest of the same stream shares
+// the same generic peerUser string server-side ("guest:<streamId>").
 function renderConnectedGuests(s) {
   const guests = s.guests || [];
   if (!guests.length) return '';
@@ -1841,17 +1977,9 @@ function renderConnectedGuests(s) {
     const slot = slots.find((sl) => sl && sl.peerId === g.peerId);
     const label = slot?.user || 'Invitado';
     return `
-    <div style="display:flex; align-items:center; gap:var(--space-sm); padding:var(--space-2xs) 0; font-size:var(--text-sm);">
-      <span style="flex:1; color:var(--color-text-muted);">${label}</span>
-      <button type="button" onclick="disconnectGuest('${g.peerId}')"
-        style="background:var(--color-danger-subtle); font-size:var(--text-sm); padding:var(--space-2xs) var(--space-sm); color:var(--color-danger-hover);" title="Desconectar a este invitado">Desconectar</button>
-    </div>`;
+    <button type="button" class="btn-disconnect-guest" onclick="disconnectGuest('${g.peerId}')" title="Desconectar a ${label}">✖ ${label}</button>`;
   }).join('');
-  return `
-    <div style="margin-top:var(--space-sm); padding-top:var(--space-sm); border-top:1px dashed var(--color-border);">
-      <div style="font-size:var(--text-sm); color:var(--color-text-muted); margin-bottom:var(--space-2xs);">Invitados conectados (${guests.length})</div>
-      ${rows}
-    </div>`;
+  return `<div class="stream-card-guests-label">Invitados (${guests.length})</div>${rows}`;
 }
 
 // Guest-link generation ("Copiar enlace"): reuses lastStreams (already kept
@@ -1887,15 +2015,11 @@ function renderAdminStreamsList() {
   container.innerHTML = lastStreams.map(s => {
     const label = s.streamName || s.streamId.replace('stream-', 'CH ');
     const canManage = isAdmin || (isPublisher && s.metadata?.user === currentUsername);
-    // Admin/publisher PGM "listen" (monitor-only, see togglePgmListen): one
-    // button per stream's box, since more than one may be manageable at once.
-    const listening = pgmListenStreamId === s.streamId;
-    const manageControls = canManage ? `
-        <button type="button" class="btn-pgm-listen ${listening ? 'active' : ''}" onclick="togglePgmListen('${s.streamId}')"
-          title="Escuchar el PGM de este stream (solo escucha, no habla)">${listening ? 'Escuchando PGM' : 'Escuchar PGM'}</button>` : '';
     const forceStopBtn = isAdmin ? `
-        <button onclick="forceStopStream('${s.streamId}')" style="background:var(--color-danger-subtle); font-size:var(--text-sm); padding:var(--space-xs) var(--space-md); color:var(--color-danger-hover);"
+        <button type="button" class="stream-card-force-stop" onclick="forceStopStream('${s.streamId}')"
           title="Cierra este stream ahora mismo en el servidor, sin afectar a los demás (el publisher deberá volver a iniciarlo)">Forzar cierre</button>` : '';
+    // "Encima de los faders": enlace de invitado + enlace HLS, agrupados en
+    // una sola fila arriba del bloque de mezcla (ver .stream-card-links-row).
     const linkButtons = canManage ? `
         <span class="link-status" data-stream="${s.streamId}" style="font-size:var(--text-sm); color:var(--color-text-muted); min-width:140px;"></span>
         <button onclick="copyGuestLink('${s.streamId}')" style="background:var(--color-surface-raised); color:var(--color-info); font-size:var(--text-sm); padding:var(--space-xs) var(--space-md);">Copiar enlace</button>
@@ -1908,24 +2032,23 @@ function renderAdminStreamsList() {
         <span class="hls-link-status" data-stream="${s.streamId}" style="font-size:var(--text-sm); color:var(--color-text-muted); min-width:100px;"></span>
         <button onclick="copyHlsLink('${s.streamId}')" style="background:var(--color-surface-raised); color:var(--color-text); font-size:var(--text-sm); padding:var(--space-xs) var(--space-md);"
           title="Copiar enlace HLS (para reproducir en Smart TV/WebOS)">Copiar HLS</button>`;
-    // Server-side program audio mix (ambiente + PGM -> una sola señal de
-    // programa, ver program-audio-mixer.js): disponible para CUALQUIER
-    // stream manejable, de cámara o SRT -- separado del toggle persistido
-    // específico de cada entrada SRT (ver renderSrtInputs), que es el que
-    // sobrevive un reinicio del backend.
-    const mixButton = canManage ? `
-        <button type="button" class="btn-srt-mix ${s.programAudioMixEnabled ? 'active' : ''}" onclick="toggleProgramAudioMix('${s.streamId}', ${!s.programAudioMixEnabled})"
-          style="font-size:var(--text-sm); padding:var(--space-xs) var(--space-md);"
-          title="Mezclar el PGM de los comentaristas con el audio ambiente en la se\u00f1al de programa">${s.programAudioMixEnabled ? '\ud83c\udf9a Mezclando PGM' : '\ud83c\udf9a Mezclar PGM'}</button>` : '';
+    // "A la derecha de los faders, en columna": invitados conectados + forzar
+    // cierre (ver .stream-card-side-column). "Mezclar PGM" ahora vive dentro
+    // de renderPgmSlots, debajo del fader de Ambiente.
+    const sideColumn = canManage ? `
+      <div class="stream-card-side-column">
+        ${renderConnectedGuests(s)}
+        ${forceStopBtn}
+      </div>` : '';
     return `
-    <div style="padding:var(--space-sm); border-bottom:1px solid var(--color-border);">
-      <div style="display:flex; align-items:center; gap:var(--space-md);">
-        <span style="flex:1; font-weight:var(--font-weight-bold);">${label}</span>${manageControls}
-        ${linkButtons}${hlsLinkButton}${mixButton}${forceStopBtn}
-      </div>
+    <div class="stream-card">
+      <div class="stream-card-title">${label}</div>
+      <div class="stream-card-links-row">${linkButtons}${hlsLinkButton}</div>
       ${canManage ? renderTalkbackStatus(s) : ''}
-      ${canManage ? renderPgmSlots(s) : ''}
-      ${canManage ? renderConnectedGuests(s) : ''}
+      <div class="stream-card-mixer-row">
+        <div class="stream-card-mixer-main">${canManage ? renderPgmSlots(s) : ''}</div>
+        ${sideColumn}
+      </div>
     </div>`;
   }).join('');
 }

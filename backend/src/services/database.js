@@ -648,6 +648,23 @@ function setSrtInputProgramAudioMix(id, enabled) {
   return getSrtInputById(id);
 }
 
+// Same as setSrtInputProgramAudioMix above, but keyed by the stream_id used
+// everywhere else in the system (mediasoup-manager.js/signaling.js only ever
+// deal in streamId, never the srt_inputs table's own numeric id). This is
+// what makes the main admin "Mezclar PGM" toggle (ws 'setProgramAudioMix' in
+// ws/signaling.js) survive a backend restart -- previously that handler only
+// flipped the in-memory programAudioMixWanted Set, never touching this
+// column, so the dedicated POST /api/srt-inputs/:id/program-audio-mix
+// endpoint's persistence was effectively dead code from the main UI's
+// perspective. A no-op (returns null) for a camera-origin stream, which has
+// no srt_inputs row at all.
+function setSrtInputProgramAudioMixByStreamId(streamId, enabled) {
+  const row = db.prepare('SELECT * FROM srt_inputs WHERE stream_id = ?').get(streamId);
+  if (!row) return null;
+  db.prepare('UPDATE srt_inputs SET program_audio_mix_enabled = ? WHERE id = ?').run(enabled ? 1 : 0, row.id);
+  return getSrtInputById(row.id);
+}
+
 function deleteSrtInput(id) {
   const row = getSrtInputById(id);
   if (!row) return null;
@@ -773,6 +790,7 @@ module.exports = {
   updateSrtInput,
   setSrtInputEnabled,
   setSrtInputProgramAudioMix,
+  setSrtInputProgramAudioMixByStreamId,
   deleteSrtInput,
   getSrtOutputs,
   getSrtOutputById,

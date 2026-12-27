@@ -462,16 +462,19 @@ async function setupDevice() {
 }
 
 // ── Monitor grid ──
-// Each cell independently subscribes to a feed (= stream) over the SAME
-// recvTransport, without tearing down the other cells' consumers -- the
-// same non-exclusive multi-consumer pattern viewer.js already uses for the
-// admin's PGM "listen"/cross-monitor features (see consumePgmListenSlot).
+// Each cell independently subscribes to a feed (= stream) as a LOW
+// bitrate/resolution HLS rendition (see qc-preview-manager.js) via hls.js,
+// instead of the full-bitrate WebRTC 'subscribe' flow viewer.js uses --
+// see the approved plan this was built from. Plain <video> elements, so
+// cells are fully independent of each other and of any mediasoup transport.
 const MAX_CELLS = 4;
 const gridCells = Array.from({ length: MAX_CELLS }, (_, i) => ({
-  index: i, streamId: null, consumers: [], producerId: null,
+  index: i, streamId: null, producerId: null, hls: null,
   vuSourceNode: null, vuSplitterNode: null, vuAnalyserL: null, vuAnalyserR: null,
-  // Signal-loss detection (point 5):
-  lastFrameCount: undefined, lastFrameCheckedAt: 0, noSignal: false,
+  // Signal-loss detection (point 5) -- driven by the <video> element's own
+  // currentTime now (HLS playback), not a WebRTC Consumer's framesDecoded
+  // stat (see startStatsPolling).
+  lastCurrentTime: undefined, lastFrameCheckedAt: 0, noSignal: false,
   reconnectAttempt: 0, reconnectTimer: null,
 }));
 let activeCellIndex = 0;
@@ -496,18 +499,30 @@ document.addEventListener('click', () => {
   if (qcAudioCtx && qcAudioCtx.state === 'suspended') qcAudioCtx.resume().catch(() => {});
 });
 
-function setupCellVuMeter(cellIndex, audioTrack) {
+// QC preview feeds are plain HLS <video> elements now (no WebRTC audio
+// track to tap directly) -- taps the element's own output via
+// createMediaElementSource instead of createMediaStreamSource(track).
+// IMPORTANT: the Web Audio API only allows ONE MediaElementSourceNode ever
+// to be created per <video> element (a second call throws) -- cached on
+// the element itself (video._vuSource) so re-subscribing the SAME cell
+// (teardownCellVuMeter/setupCellVuMeter run on every subscribeToFeed)
+// reuses it instead of trying to recreate it. Routing the source onward to
+// ctx.destination is REQUIRED once an element's audio is tapped this way --
+// its native output path is bypassed otherwise, which would silently mute
+// the active cell's audio.
+function setupCellVuMeter(cellIndex, video) {
   teardownCellVuMeter(cellIndex);
-  if (!audioTrack) return;
+  if (!video) return;
   const cell = gridCells[cellIndex];
   try {
     const ctx = getQcAudioCtx();
-    const source = ctx.createMediaStreamSource(new MediaStream([audioTrack]));
+    const source = video._vuSource || (video._vuSource = ctx.createMediaElementSource(video));
     const splitter = ctx.createChannelSplitter(2);
     const analyserL = ctx.createAnalyser();
     const analyserR = ctx.createAnalyser();
     analyserL.fftSize = 512;
     analyserR.fftSize = 512;
+    source.connect(ctx.destination);
     source.connect(splitter);
     splitter.connect(analyserL, 0);
     splitter.connect(analyserR, 1);
@@ -649,32 +664,23 @@ async function onFeedPicked(cellIndex, streamId) {
 }
 
 async function subscribeToFeed(cellIndex, streamId) {
-  if (!transport) return;
   unsubscribeFeed(cellIndex, /* keepPicker */ true);
   const cell = gridCells[cellIndex];
   cell.streamId = streamId;
   const stream = lastStreams.find((s) => s.streamId === streamId);
   cell.producerId = stream?.producerId || null;
   try {
-    const sub = await request('subscribe', { streamId });
-    const consumerList = sub.consumers || [sub];
-    const tracks = [];
-    for (const cd of consumerList) {
-      const consumer = await transport.consume({ id: cd.id, producerId: cd.producerId, kind: cd.kind, rtpParameters: cd.rtpParameters });
-      cell.consumers.push(consumer);
-      tracks.push(consumer.track);
-      await request('resumeConsumer', { consumerId: consumer.id });
-    }
+    const sub = await request('subscribeQcPreview', { streamId });
     const video = document.getElementById(`feed-video-${cellIndex}`);
-    video.srcObject = new MediaStream(tracks);
+    attachHlsToCell(cellIndex, video, sub.playlistUrl);
     // Exclusive audio (point: "feed activo con audio, resto en silencio"):
     // only the ACTIVE cell plays audio; everything else stays muted.
     video.muted = (cellIndex !== activeCellIndex);
     video.play().catch(() => {});
-    setupCellVuMeter(cellIndex, tracks.find((t) => t.kind === 'audio'));
+    setupCellVuMeter(cellIndex, video);
     document.getElementById(`feed-label-${cellIndex}`).textContent = stream?.streamName || streamId;
     updateMuteIcon(cellIndex);
-    cell.lastFrameCount = undefined;
+    cell.lastCurrentTime = undefined;
     cell.lastFrameCheckedAt = Date.now();
     clearNoSignal(cellIndex);
     renderSessionBadges();
@@ -684,16 +690,48 @@ async function subscribeToFeed(cellIndex, streamId) {
   }
 }
 
+// Attaches cellIndex's low-bitrate QC preview (see qc-preview-manager.js) to
+// its <video> element via hls.js, falling back to the browser's native HLS
+// support (Safari) when hls.js itself isn't usable -- same pattern as
+// web/hls.html's own attachHls(). A fatal hls.js error marks the cell "sin
+// se\u00f1al" and lets the normal reconnect backoff (see scheduleReconnect)
+// take over, rather than relying on hls.js's own (much shorter) internal
+// retry alone.
+function attachHlsToCell(cellIndex, video, playlistUrl) {
+  const cell = gridCells[cellIndex];
+  const url = new URL(playlistUrl, baseUrl).href;
+  if (window.Hls && window.Hls.isSupported()) {
+    const hls = new window.Hls();
+    cell.hls = hls;
+    hls.loadSource(url);
+    hls.attachMedia(video);
+    hls.on(window.Hls.Events.ERROR, (_evt, data) => {
+      if (data && data.fatal) markNoSignal(cellIndex);
+    });
+  } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+    cell.hls = null;
+    video.src = url;
+  } else {
+    console.error('Este navegador no soporta HLS.');
+  }
+}
+
 function unsubscribeFeed(cellIndex, keepPicker) {
   const cell = gridCells[cellIndex];
-  for (const c of cell.consumers) { try { c.close(); } catch (_) {} }
-  cell.consumers = [];
+  if (cell.streamId) {
+    // Fire-and-forget: tells the server this peer no longer wants this
+    // stream's preview pipeline (see mediasoup-manager.js's
+    // unsubscribeQcPreview) -- the grace-period teardown there means a
+    // missed/late request here is harmless either way.
+    request('unsubscribeQcPreview', { streamId: cell.streamId }).catch(() => {});
+  }
+  if (cell.hls) { try { cell.hls.destroy(); } catch (_) {} cell.hls = null; }
   cell.streamId = null;
   cell.producerId = null;
   teardownCellVuMeter(cellIndex);
   clearNoSignal(cellIndex);
   const video = document.getElementById(`feed-video-${cellIndex}`);
-  if (video) { video.srcObject = null; }
+  if (video) { video.removeAttribute('src'); video.load(); }
   const label = document.getElementById(`feed-label-${cellIndex}`);
   if (label) label.textContent = '';
   if (!keepPicker) {
@@ -756,11 +794,11 @@ document.addEventListener('fullscreenchange', () => {
 });
 
 // ── "Sin señal" detection + auto-reconnect with growing backoff (point 5) ──
-// Polls each subscribed cell's video consumer stats for framesDecoded; if
-// it hasn't advanced in ~5s, shows the SIN SEÑAL overlay and starts
-// retrying subscribeToFeed() with backoff 2/4/8/15s (capped), without ever
-// dropping the feed from its cell -- it just keeps retrying until frames
-// resume, at which point the next stats poll clears the overlay.
+// Polls each subscribed cell's <video> element's currentTime; if it hasn't
+// advanced in ~5s, shows the SIN SEÑAL overlay and starts retrying
+// subscribeToFeed() with backoff 2/4/8/15s (capped), without ever dropping
+// the feed from its cell -- it just keeps retrying until playback resumes,
+// at which point the next poll clears the overlay.
 const STATS_POLL_MS = 1500;
 const NO_SIGNAL_THRESHOLD_MS = 5000;
 const RECONNECT_BACKOFFS_MS = [2000, 4000, 8000, 15000];
@@ -802,25 +840,20 @@ function scheduleReconnect(cellIndex) {
 }
 
 function startStatsPolling() {
-  setInterval(async () => {
+  setInterval(() => {
     for (const cell of gridCells) {
       if (!cell.streamId) continue;
-      const videoConsumer = cell.consumers.find((c) => c.track && c.track.kind === 'video');
-      if (!videoConsumer) continue;
-      try {
-        const stats = await videoConsumer.getStats();
-        let framesDecoded = null;
-        stats.forEach((r) => { if (r.type === 'inbound-rtp' && r.kind === 'video') framesDecoded = r.framesDecoded; });
-        if (framesDecoded === null) continue;
-        const now = Date.now();
-        if (cell.lastFrameCount === undefined || framesDecoded !== cell.lastFrameCount) {
-          cell.lastFrameCount = framesDecoded;
-          cell.lastFrameCheckedAt = now;
-          if (cell.noSignal) clearNoSignal(cell.index);
-        } else if (now - (cell.lastFrameCheckedAt || now) > NO_SIGNAL_THRESHOLD_MS) {
-          markNoSignal(cell.index);
-        }
-      } catch (_) { /* consumer may have just closed mid-poll -- ignore */ }
+      const video = document.getElementById(`feed-video-${cell.index}`);
+      if (!video) continue;
+      const currentTime = video.currentTime;
+      const now = Date.now();
+      if (cell.lastCurrentTime === undefined || currentTime !== cell.lastCurrentTime) {
+        cell.lastCurrentTime = currentTime;
+        cell.lastFrameCheckedAt = now;
+        if (cell.noSignal) clearNoSignal(cell.index);
+      } else if (now - (cell.lastFrameCheckedAt || now) > NO_SIGNAL_THRESHOLD_MS) {
+        markNoSignal(cell.index);
+      }
     }
   }, STATS_POLL_MS);
 }
@@ -1539,3 +1572,4 @@ setInterval(() => {
 }, 10000);
 
 showLogin();
+

@@ -97,6 +97,24 @@ async function main() {
     }
   }
 
+  // Same "desired state persists across a backend restart" expectation for
+  // clip recording (see services/clip-recorder.js): an open QC session (DB
+  // table, see openSession above) means "actively monitoring this feed",
+  // which is exactly when the rolling incident-clip buffer should be
+  // running -- but ms.setClipRecordingEnabled only tracks this in the
+  // in-memory clipWanted Set, wiped on every restart with no recovery
+  // unlike srt_inputs/srt_outputs above. Without this, a restart silently
+  // stops recording for any feed an operator is already monitoring, and
+  // incidents marked afterwards have no clip until the operator happens to
+  // close+reopen the session.
+  for (const session of db.getSessions({ status: 'open' })) {
+    try {
+      await ms.setClipRecordingEnabled(session.stream_id, true);
+    } catch (err) {
+      console.error(`[QC] Failed to resume clip recording for "${session.stream_id}": ${err.message}`);
+    }
+  }
+
   const app = express();
   // Default express.json() limit is 100kb -- a QC incident's snapshot
   // (base64 JPEG frame grabbed from the video, see captureSnapshotForDescribe()/

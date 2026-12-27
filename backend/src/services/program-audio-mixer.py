@@ -105,9 +105,23 @@ class ProgramAudioMixer:
         # its own docs) adjust the ambient-vs-PGM balance in the final mix
         # live, without tearing down/rebuilding anything -- a GstElement
         # property change takes effect immediately, mid-stream.
+        # `rtpjitterbuffer latency=20` (GStreamer's default is 200ms): this
+        # udpsrc is fed ONLY by a mediasoup PlainTransport on the SAME host
+        # (127.0.0.1, see program-audio-mixer.js's ambientTransport) -- real
+        # network jitter simply doesn't exist on that hop, so the 200ms
+        # default is pure, wasted latency sitting on top of the ambient
+        # audio, stacked with every OTHER rtpjitterbuffer this same voice
+        # signal passes through end-to-end (a PGM speaker's own slot branch
+        # below, PLUS another one in srt-output-manager.js/hls-manager.js
+        # once this mix becomes the stream's public audioProducer) -- this
+        # is the main source of the reported "audio arrives noticeably
+        # delayed vs video" symptom. 20ms leaves comfortable margin for
+        # local thread-scheduling jitter (there is no real packet loss/
+        # reordering to recover from on loopback) while cutting ~180ms off
+        # this one hop.
         ambient_desc = (
             f"udpsrc port={ambient_port} caps=\"{ambient_caps}\" "
-            "! rtpjitterbuffer ! rtpopusdepay ! opusdec ! audioconvert ! audioresample "
+            "! rtpjitterbuffer latency=20 ! rtpopusdepay ! opusdec ! audioconvert ! audioresample "
             "! volume name=ambient_volume "
             "! capsfilter caps=audio/x-raw,format=F32LE,rate=48000,channels=2"
         )
@@ -143,9 +157,13 @@ class ProgramAudioMixer:
 
     def add_slot(self, slot: int, port: int, caps: str) -> None:
         self.remove_slot(slot, _silent=True)  # replace any stale branch for this slot first
+        # Same `latency=20` loopback-only rationale as the ambient branch
+        # above -- this is the hop that matters most for a commentator's own
+        # voice (PGM), since it's the FIRST of (at least) two rtpjitterbuffer
+        # stages their audio passes through before reaching any output.
         bin_desc = (
             f"udpsrc port={port} caps=\"{caps}\" "
-            "! rtpjitterbuffer ! rtpopusdepay ! opusdec ! audioconvert ! audioresample "
+            "! rtpjitterbuffer latency=20 ! rtpopusdepay ! opusdec ! audioconvert ! audioresample "
             "! capsfilter caps=audio/x-raw,format=F32LE,rate=48000,channels=2"
         )
         try:

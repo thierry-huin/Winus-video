@@ -68,6 +68,29 @@ function rtpCapsFor(rtpParameters) {
     `payload=${codec.payloadType},clock-rate=${codec.clockRate}`;
 }
 
+// Builds a minimal, explicit RTP capability set containing ONLY `producer`'s
+// own codec, with an EMPTY rtcpFeedback array, instead of handing the
+// Router's full rtpCapabilities to transport.consume() (see
+// srt-output-manager.js's own _plainRtpCapabilities for the full writeup).
+// Audio/Opus doesn't get RTX auto-added by mediasoup the way video does, so
+// this is lower-risk here, but still avoids negotiating nack/pli/fir
+// feedback (and whatever header extensions the router supports) that this
+// GStreamer worker neither needs nor understands.
+function _plainRtpCapabilities(producer) {
+  const codec = producer.rtpParameters.codecs[0];
+  return {
+    codecs: [{
+      kind: producer.kind,
+      mimeType: codec.mimeType,
+      preferredPayloadType: codec.payloadType,
+      clockRate: codec.clockRate,
+      channels: codec.channels,
+      parameters: codec.parameters,
+      rtcpFeedback: [],
+    }],
+  };
+}
+
 function spawnWorker(streamId) {
   const proc = spawn('python3', [path.join(__dirname, 'program-audio-mixer.py')], {
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -116,7 +139,7 @@ async function startMix(streamId, router, ambientAudioProducer, onOutputProducer
   await ambientTransport.connect({ ip: '127.0.0.1', port: ambientPort });
   const ambientConsumer = await ambientTransport.consume({
     producerId: ambientAudioProducer.id,
-    rtpCapabilities: router.rtpCapabilities,
+    rtpCapabilities: _plainRtpCapabilities(ambientAudioProducer),
     paused: true,
   });
 
@@ -208,7 +231,7 @@ async function _addSlot(streamId, slot, producer, router) {
   await transport.connect({ ip: '127.0.0.1', port });
   const consumer = await transport.consume({
     producerId: producer.id,
-    rtpCapabilities: router.rtpCapabilities,
+    rtpCapabilities: _plainRtpCapabilities(producer),
     paused: true,
   });
   // Re-check the session is still the same one (and still wants this exact

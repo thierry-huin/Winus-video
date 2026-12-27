@@ -5,6 +5,7 @@ const hlsManager = require('./hls-manager');
 const clipRecorder = require('./clip-recorder');
 const programAudioMixer = require('./program-audio-mixer');
 const srtOutputManager = require('./srt-output-manager');
+const qcPreviewManager = require('./qc-preview-manager');
 
 // Emits 'returnProducerChanged' ({ streamId, kind, slot? }) whenever the active PGM/Talkback
 // producer for a stream changes (new producer, or the previous one closed). The publisher
@@ -49,6 +50,18 @@ const srtOutputsWanted = new Map();
 // need reconnecting whenever a given SOURCE stream's Producers change,
 // without scanning every entry in srtOutputsWanted.
 const srtOutputsBySource = new Map();
+// QC Editorial's low-bitrate monitor preview (see qc-preview-manager.js):
+// unlike hlsWanted/clipWanted/programAudioMixWanted above (explicit on/off
+// toggles), this feature's own "desired state" IS its set of current
+// viewers -- streamId -> Set<peerId> of QC clients with that stream
+// currently picked into a grid cell (see subscribeQcPreview/
+// unsubscribeQcPreview below). A pipeline runs iff its Set is non-empty.
+const qcPreviewRefs = new Map();
+// streamId -> debounce/grace timer (see unsubscribeQcPreview's grace-period
+// teardown, to avoid start/stop thrashing when an operator flips through
+// feeds or multiple QC clients briefly overlap on the same stream).
+const qcPreviewStopTimers = new Map();
+const QC_PREVIEW_STOP_GRACE_MS = 20000;
 // Viewer peers: peerId -> { recvTransport, consumers: Map<consumerId, consumer>, rtpCapabilities }
 const peers = new Map();
 
@@ -216,6 +229,15 @@ async function publishStream(streamId, { transport, kind, rtpParameters, metadat
   // stuck on the old (now-closed) pair.
   if (srtOutputsBySource.has(streamId) && existing.producer && (kind === 'video' || kind === 'audio')) {
     for (const outputId of srtOutputsBySource.get(streamId)) _scheduleSrtOutputRestart(outputId);
+  }
+
+  // Same auto-restart rationale as above, for QC Editorial's low-bitrate
+  // monitor preview (see qc-preview-manager.js): if at least one QC client
+  // currently has this stream picked into a grid cell (qcPreviewRefs is
+  // non-empty), transparently bring the preview pipeline back against the
+  // new Producer instead of leaving the operator's cell silently frozen.
+  if ((qcPreviewRefs.get(streamId)?.size || 0) > 0 && existing.producer && (kind === 'video' || kind === 'audio')) {
+    _scheduleQcPreviewRestart(streamId);
   }
 
   return { producerId: producer.id };
@@ -415,6 +437,65 @@ function stopSrtOutput(outputId) {
   srtOutputManager.stopOutput(outputId);
 }
 
+// streamId -> debounce timer (see _scheduleQcPreviewRestart) -- same
+// debouncing rationale as hlsRestartTimers/clipRestartTimers above.
+const qcPreviewRestartTimers = new Map();
+
+function _scheduleQcPreviewRestart(streamId) {
+  clearTimeout(qcPreviewRestartTimers.get(streamId));
+  qcPreviewRestartTimers.set(streamId, setTimeout(() => {
+    qcPreviewRestartTimers.delete(streamId);
+    _restartQcPreviewFor(streamId).catch((err) =>
+      console.error(`[QcPreview] ${streamId}: auto-restart failed: ${err.message}`));
+  }, 500));
+}
+
+async function _restartQcPreviewFor(streamId) {
+  const stream = streams.get(streamId);
+  if (!stream?.producer) return;
+  await qcPreviewManager.startQcPreview(streamId, router, stream.producer, stream.audioProducer);
+}
+
+/** Called by the WS 'subscribeQcPreview' case (see ws/signaling.js) whenever
+ * a QC Editorial client (web/qc.js) picks `streamId` into one of its grid
+ * cells. Unlike hlsWanted/clipWanted/programAudioMixWanted (explicit on/off
+ * toggles), this feature's own "desired state" IS its live set of viewers
+ * (`qcPreviewRefs`) -- the pipeline starts the moment the first peer
+ * subscribes and keeps running as long as at least one still is. Returns
+ * the public playlist URL once the pipeline is confirmed running (starting
+ * it first if this is the first subscriber, or reusing the already-running
+ * one otherwise). */
+async function subscribeQcPreview(peerId, streamId) {
+  const stream = streams.get(streamId);
+  if (!stream?.producer || stream.producer.closed) throw new Error(`Stream not found or not live: ${streamId}`);
+  if (!qcPreviewRefs.has(streamId)) qcPreviewRefs.set(streamId, new Set());
+  qcPreviewRefs.get(streamId).add(peerId);
+  clearTimeout(qcPreviewStopTimers.get(streamId));
+  qcPreviewStopTimers.delete(streamId);
+  const playlistUrl = (qcPreviewManager.isRunning(streamId) && qcPreviewManager.getPlaylistUrl(streamId))
+    || await qcPreviewManager.startQcPreview(streamId, router, stream.producer, stream.audioProducer);
+  return { playlistUrl };
+}
+
+/** Called by the WS 'unsubscribeQcPreview' case (and by cleanupPeer below,
+ * for a QC client that disconnects without explicitly unsubscribing first)
+ * whenever `peerId` drops `streamId` from its grid. Once the LAST viewer is
+ * gone, the pipeline is stopped after a short grace period (NOT
+ * immediately) -- avoids start/stop thrashing when an operator quickly
+ * flips through feeds, or when multiple QC clients briefly overlap on the
+ * same stream. */
+function unsubscribeQcPreview(peerId, streamId) {
+  const refs = qcPreviewRefs.get(streamId);
+  if (!refs) return;
+  refs.delete(peerId);
+  if (refs.size > 0) return;
+  clearTimeout(qcPreviewStopTimers.get(streamId));
+  qcPreviewStopTimers.set(streamId, setTimeout(() => {
+    qcPreviewStopTimers.delete(streamId);
+    if ((qcPreviewRefs.get(streamId)?.size || 0) === 0) qcPreviewManager.stopQcPreview(streamId);
+  }, QC_PREVIEW_STOP_GRACE_MS));
+}
+
 /** Computes the currently active PGM slots for `streamId` (as
  * [{ slot, producer }], skipping empty/closed ones) and tells
  * program-audio-mixer.js to reconcile its live mix against them. No-op if
@@ -593,6 +674,14 @@ function unpublishStream(streamId) {
   // Same deal for the incident clip buffer (NOT clipWanted.delete() -- see
   // setClipRecordingEnabled above).
   clipRecorder.stopClipRecording(streamId);
+  // Same deal for QC Editorial's low-bitrate monitor preview (NOT
+  // qcPreviewRefs.delete() -- its viewers haven't actually unsubscribed,
+  // see subscribeQcPreview/unsubscribeQcPreview above; publishStream's
+  // auto-restart hook brings it back automatically if this stream
+  // republishes while at least one QC client still has it picked).
+  clearTimeout(qcPreviewRestartTimers.get(streamId));
+  qcPreviewRestartTimers.delete(streamId);
+  qcPreviewManager.stopQcPreview(streamId);
   streams.delete(streamId);
   console.log(`[mediasoup] Stream unpublished: ${streamId}`);
 }
@@ -710,6 +799,13 @@ function _ensurePeer(peerId) {
              // so the publisher's technician (if any) and any connected admin browser can
              // both hear the SAME Talkback audio at once.
              talkbackConsumers: new Map(),
+             // Admin "Escuchar Programa" (see consumeProgramAudio): streamId -> Consumer,
+             // on this ADMIN peer's OWN recvTransport, for that stream's REAL final
+             // program audio (stream.audioProducer -- ambient, or ambient+PGM mixed if
+             // program audio mixing is on). Fully independent of the PGM "listen"/
+             // cross-monitor path (pgmPeerConsumers above), which only ever exposes RAW,
+             // unmixed per-slot commentator audio.
+             programAudioConsumers: new Map(),
              rtpCapabilities: null };
     peers.set(peerId, peer);
   }
@@ -1297,6 +1393,60 @@ async function consumeTalkbackAudio(peerId, streamId) {
 }
 
 /**
+ * Admin "Escuchar Programa": lets any connected admin/superadmin (or a
+ * publisher monitoring their OWN stream, see canManageStream) hear the REAL
+ * final program audio for `streamId` -- exactly `stream.audioProducer`,
+ * whatever that currently is (plain ambient, or ambient+PGM mixed if
+ * program audio mixing is on, see setProgramAudioMixEnabled) -- over the
+ * admin's own recvTransport. Deliberately separate from the existing PGM
+ * "listen"/cross-monitor path (consumePgmPeerAudio), which only ever exposes
+ * RAW, unmixed per-slot commentator audio and never includes ambient at
+ * all -- this is the only way to verify what's actually being sent out via
+ * SRT/HLS/every viewer, not just what one individual commentator is
+ * producing. Returns null if the stream currently has no audio at all (no
+ * ambient Producer yet).
+ */
+async function consumeProgramAudio(peerId, streamId) {
+  const peer = peers.get(peerId);
+  if (!peer?.recvTransport || !peer.rtpCapabilities) throw new Error(`Peer not ready: ${peerId}`);
+  const stream = streams.get(streamId);
+  if (!stream) throw new Error(`Stream not found: ${streamId}`);
+
+  const producer = stream.audioProducer;
+  if (!producer || producer.closed) {
+    const old = peer.programAudioConsumers.get(streamId);
+    if (old && !old.closed) { try { old.close(); } catch (_) {} }
+    peer.programAudioConsumers.delete(streamId);
+    return null;
+  }
+  if (!router.canConsume({ producerId: producer.id, rtpCapabilities: peer.rtpCapabilities })) {
+    throw new Error('Cannot consume program audio: capability mismatch');
+  }
+
+  const oldConsumer = peer.programAudioConsumers.get(streamId);
+  if (oldConsumer && !oldConsumer.closed) {
+    try { oldConsumer.close(); } catch (_) {}
+  }
+
+  const consumer = await peer.recvTransport.consume({
+    producerId: producer.id,
+    rtpCapabilities: peer.rtpCapabilities,
+    paused: true,
+  });
+  peer.consumers.set(consumer.id, consumer);
+  peer.programAudioConsumers.set(streamId, consumer);
+  const forget = () => {
+    peer.consumers.delete(consumer.id);
+    if (peer.programAudioConsumers.get(streamId) === consumer) peer.programAudioConsumers.delete(streamId);
+  };
+  consumer.on('transportclose', forget);
+  consumer.on('producerclose', forget);
+
+  console.log(`[mediasoup] Program audio consumed by admin: peer=${peerId} stream=${streamId} producer=${producer.id}`);
+  return { id: consumer.id, producerId: producer.id, kind: 'audio', rtpParameters: consumer.rtpParameters };
+}
+
+/**
  * Explicitly pause/resume the SERVER-side return-audio Producer for a peer's
  * kind (called when the viewer toggles Mic/Talkback off/on). This is a
  * defense-in-depth complement to mediasoup-client's local track.enabled
@@ -1350,7 +1500,24 @@ function setPeerRtpCapabilities(peerId, rtpCapabilities) {
 
 // ======================== CONSUME (viewer subscribes to stream) ========================
 
-async function subscribe(peerId, streamId) {
+// `guestLink`: true when the caller (see ws/signaling.js's 'subscribe' case)
+// is a guest-link session scoped to exactly this one stream -- i.e. a
+// potential PGM speaker, never a plain logged-in viewer/admin. Such a
+// session ALSO gets every other active PGM slot's raw audio separately via
+// the cross-monitor feature (see consumePgmPeerAudio/'pgmPeerChanged'),
+// which deliberately excludes the caller's OWN slot. If this main
+// subscription handed it `stream.audioProducer` whenever program audio
+// mixing is on, that Producer already has every PGM speaker (including the
+// caller itself) baked into the ambient audio -- so the commentator would
+// hear themselves, AND hear every other commentator twice (once via the
+// mix, once via cross-monitor). Pinning guest links to the ambient-only
+// Producer (kept alive for exactly this purpose, see setProgramAudioMixEnabled)
+// restores proper "N-1" monitoring regardless of whether mixing is on for
+// the OUTPUT (SRT/HLS/regular viewers, which must keep getting the full,
+// self-inclusive mix). A guest link with PGM disabled for it (Talkback-only,
+// metadata.pgmEnabled === false) is never itself a potential PGM speaker, so
+// it keeps getting the normal/full mix like any other viewer.
+async function subscribe(peerId, streamId, { guestLink } = {}) {
   const peer = peers.get(peerId);
   if (!peer?.recvTransport || !peer.rtpCapabilities) {
     throw new Error(`Peer not ready: ${peerId}`);
@@ -1377,9 +1544,11 @@ async function subscribe(peerId, streamId) {
   }
 
   // Audio consumer
-  if (stream.audioProducer && router.canConsume({ producerId: stream.audioProducer.id, rtpCapabilities: peer.rtpCapabilities })) {
+  const isPgmCapableGuest = guestLink && stream.metadata?.pgmEnabled !== false;
+  const audioProducer = (isPgmCapableGuest && stream.ambientAudioProducer) || stream.audioProducer;
+  if (audioProducer && router.canConsume({ producerId: audioProducer.id, rtpCapabilities: peer.rtpCapabilities })) {
     const consumer = await peer.recvTransport.consume({
-      producerId: stream.audioProducer.id,
+      producerId: audioProducer.id,
       rtpCapabilities: peer.rtpCapabilities,
       paused: true,
     });
@@ -1387,14 +1556,15 @@ async function subscribe(peerId, streamId) {
     consumer.on('transportclose', () => peer.consumers.delete(consumer.id));
     consumer.on('producerclose', () => peer.consumers.delete(consumer.id));
     results.push({
-      id: consumer.id, producerId: stream.audioProducer.id,
+      id: consumer.id, producerId: audioProducer.id,
       kind: 'audio', rtpParameters: consumer.rtpParameters, streamId,
     });
   }
 
   if (results.length === 0) throw new Error(`Cannot consume: codec mismatch for stream=${streamId}`);
 
-  console.log(`[mediasoup] Subscribe: peer=${peerId} stream=${streamId} consumers=${results.map(r => r.kind).join('+')}`);  
+  console.log(`[mediasoup] Subscribe: peer=${peerId} stream=${streamId} consumers=${results.map(r => r.kind).join('+')}` +
+    (isPgmCapableGuest ? ' (ambient-only, guest link)' : ''));
   return results.length === 1 ? results[0] : { consumers: results, streamId };
 }
 
@@ -1417,6 +1587,7 @@ function cleanupPeer(peerId) {
   // actual mediasoup Consumers were already closed by the loop above.
   peer.pgmPeerConsumers?.clear();
   peer.talkbackConsumers?.clear();
+  peer.programAudioConsumers?.clear();
   for (const entry of Object.values(peer.returnProducers || {})) {
     try { entry.producer.close(); } catch (_) {}
   }
@@ -1427,6 +1598,11 @@ function cleanupPeer(peerId) {
   for (const transport of Object.values(peer.returnRecvTransports || {})) {
     try { transport?.close(); } catch (_) {}
   }
+  // A QC Editorial client (web/qc.js) that closes its tab/crashes without
+  // explicitly unsubscribing first must not leak a running preview pipeline
+  // forever -- drop it from every stream's ref set it belonged to, same
+  // grace-period teardown as an explicit unsubscribeQcPreview call.
+  for (const streamId of qcPreviewRefs.keys()) unsubscribeQcPreview(peerId, streamId);
   peers.delete(peerId);
   console.log(`[mediasoup] Peer cleaned up: ${peerId}`);
 }
@@ -1469,6 +1645,12 @@ function resetAll() {
   srtOutputsBySource.clear();
   for (const t of srtOutputRestartTimers.values()) clearTimeout(t);
   srtOutputRestartTimers.clear();
+  qcPreviewManager.stopAll();
+  qcPreviewRefs.clear();
+  for (const t of qcPreviewStopTimers.values()) clearTimeout(t);
+  qcPreviewStopTimers.clear();
+  for (const t of qcPreviewRestartTimers.values()) clearTimeout(t);
+  qcPreviewRestartTimers.clear();
   // Close all viewer transports
   for (const [id, p] of peers) {
     for (const c of p.consumers.values()) try { c.close(); } catch (_) {}
@@ -1501,6 +1683,7 @@ module.exports = {
   producePeerTalk,
   consumePeerTalk,
   consumeTalkbackAudio,
+  consumeProgramAudio,
   setOnAir,
   setHlsEnabled,
   setClipRecordingEnabled,
@@ -1516,6 +1699,8 @@ module.exports = {
   setPeerRtpCapabilities,
   subscribe,
   resumeConsumer,
+  subscribeQcPreview,
+  unsubscribeQcPreview,
   cleanupPeer,
   getViewerCount,
   getStats,

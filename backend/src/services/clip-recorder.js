@@ -1,3 +1,4 @@
+ 
 /**
  * Incident Clip Recorder (Frigate-inspired rolling buffer)
  *
@@ -77,6 +78,31 @@ function rtpCapsFor(kind, rtpParameters) {
     `payload=${codec.payloadType},clock-rate=${codec.clockRate}`;
 }
 
+// Builds a minimal, explicit RTP capability set containing ONLY `producer`'s
+// own codec, with an EMPTY rtcpFeedback array, instead of handing the
+// Router's full rtpCapabilities to transport.consume() (see
+// srt-output-manager.js's own _plainRtpCapabilities for the full writeup).
+// router.rtpCapabilities advertises RTX + nack/pli/fir for video, which
+// mediasoup would otherwise auto-negotiate onto this Consumer even though
+// gst-launch's own `udpsrc ! rtpjitterbuffer ! ...` has no idea what to do
+// with an RTX-wrapped retransmission (confirmed root cause of a real
+// black-picture/corrupted-video bug in the sibling srt-output-manager.js --
+// same Consumer pattern, so the same latent bug applies here).
+function _plainRtpCapabilities(producer) {
+  const codec = producer.rtpParameters.codecs[0];
+  return {
+    codecs: [{
+      kind: producer.kind,
+      mimeType: codec.mimeType,
+      preferredPayloadType: codec.payloadType,
+      clockRate: codec.clockRate,
+      channels: codec.channels,
+      parameters: codec.parameters,
+      rtcpFeedback: [],
+    }],
+  };
+}
+
 function bufferDirFor(streamId) {
   return path.join(CLIP_BUFFER_DIR, streamId);
 }
@@ -119,7 +145,7 @@ async function startClipRecording(streamId, router, videoProducer, audioProducer
   await videoTransport.connect({ ip: '127.0.0.1', port: videoPort });
   const videoConsumer = await videoTransport.consume({
     producerId: videoProducer.id,
-    rtpCapabilities: router.rtpCapabilities,
+    rtpCapabilities: _plainRtpCapabilities(videoProducer),
     paused: true,
   });
 
@@ -133,7 +159,7 @@ async function startClipRecording(streamId, router, videoProducer, audioProducer
     await audioTransport.connect({ ip: '127.0.0.1', port: audioPort });
     audioConsumer = await audioTransport.consume({
       producerId: audioProducer.id,
-      rtpCapabilities: router.rtpCapabilities,
+      rtpCapabilities: _plainRtpCapabilities(audioProducer),
       paused: true,
     });
   }
@@ -146,13 +172,27 @@ async function startClipRecording(streamId, router, videoProducer, audioProducer
     `max-size-time=${SEGMENT_SECONDS * 1000000000}`, // nanoseconds
     `max-files=${MAX_SEGMENT_FILES}`,
     'udpsrc', `port=${videoPort}`, `caps=${rtpCapsFor('video', videoConsumer.rtpParameters)}`,
-    '!', 'rtpjitterbuffer', '!', 'rtph264depay', '!', 'h264parse', 'config-interval=-1',
+    // `latency=20` (GStreamer's rtpjitterbuffer default is 200ms): loopback-
+    // only hop (same host, see hls-manager.js/srt-output-manager.js's own
+    // writeup of this exact fix) -- no real network jitter to buffer for.
+    '!', 'rtpjitterbuffer', 'latency=20', '!', 'rtph264depay', '!', 'h264parse', 'config-interval=-1',
+    // `alignment=au` is REQUIRED, not optional, once an audio branch is ALSO
+    // muxing into the same (splitmuxsink-internal, mpegtsmux-based) sink:
+    // without it, h264parse emits the SPS, PPS, and each slice NAL of one
+    // video frame as SEPARATE buffers, and the muxer (a GstAggregator
+    // subclass) only pulls ONE buffer per sink pad per aggregation cycle --
+    // confirmed in the field (see srt-output-manager.js's own writeup of
+    // this exact bug) to silently starve ALL real video data while only
+    // tiny SPS/PPS fragments get muxed, every cycle, forever. Forcing
+    // alignment=au here makes h264parse itself merge SPS+PPS+slice into the
+    // ONE buffer per frame the muxer's cycle expects.
+    '!', 'video/x-h264,stream-format=byte-stream,alignment=au',
     '!', 'splitmux.video',
   ];
   if (audioConsumer) {
     gstArgs.push(
       'udpsrc', `port=${audioPort}`, `caps=${rtpCapsFor('audio', audioConsumer.rtpParameters)}`,
-      '!', 'rtpjitterbuffer', '!', 'rtpopusdepay', '!', 'opusdec',
+      '!', 'rtpjitterbuffer', 'latency=20', '!', 'rtpopusdepay', '!', 'opusdec',
       '!', 'audioconvert', '!', 'audioresample',
       '!', 'voaacenc', 'bitrate=128000', '!', 'aacparse',
       '!', 'splitmux.audio_0',
@@ -293,3 +333,4 @@ module.exports = {
   POST_ROLL_MS,
   SEGMENT_SLACK_MS,
 };
+
