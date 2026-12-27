@@ -190,27 +190,65 @@ async function startQcPreview(streamId, router, videoProducer, audioProducer) {
     'hlssink2', 'name=hlssink',
     `location=${path.join(dir, 'segment%05d.ts')}`,
     `playlist-location=${path.join(dir, 'playlist.m3u8')}`,
-    // Shorter window than hls-manager.js's full-bitrate feature (which
-    // targets passive TV viewing): a QC operator actively watching wants
-    // the lowest latency a plain (non-LL) HLS rendition can reasonably give
-    // -- a few seconds, per the approved plan -- not hls-manager.js's wider
-    // buffer margin built for infrequent TV player startups.
-    'target-duration=1', 'playlist-length=6', 'max-files=10',
+    // Slightly wider window than the original attempt: hlssink2 cuts
+    // segments on keyframe boundaries (see gop-size below), so with a 1s
+    // GOP, real segment duration tracks ~1s regardless of this hint -- the
+    // wider playlist-length/max-files gives the player (and this pipeline,
+    // if it ever briefly falls behind) more slack before running dry.
+    'target-duration=1', 'playlist-length=8', 'max-files=12',
     'udpsrc', `port=${videoPort}`, `caps=${rtpCapsFor('video', videoConsumer.rtpParameters)}`,
     // `latency=20`: this udpsrc is fed ONLY by a mediasoup PlainTransport on
     // the SAME host (127.0.0.1) -- no real network jitter to buffer for,
     // see hls-manager.js/srt-output-manager.js's own writeup of this exact
     // fix.
-    '!', 'rtpjitterbuffer', 'latency=20', '!', ...videoDepayParse, 'config-interval=-1',
+    '!', 'rtpjitterbuffer', 'latency=20',
+    // `queue leaky=downstream` here is CRITICAL, not optional (confirmed by
+    // a real production bug this fixes: without it, every stream's video
+    // froze/dropped out and cells kept cycling through the no-signal
+    // reconnect loop). udpsrc's own socket-read task and everything
+    // downstream of it (depay/decode/scale/ENCODE/mux) all run on the SAME
+    // thread unless a queue element creates a thread boundary -- and unlike
+    // hls-manager.js's cheap passthrough remux, this pipeline's decode+
+    // openh264enc re-encode step is real, bursty CPU work (keyframes cost
+    // far more than P-frames). The instant that work falls behind for even
+    // one frame, the SAME thread can't get back to reading the udpsrc
+    // socket in time, the kernel's UDP receive buffer fills up, and RTP
+    // packets start getting dropped -- exactly the "Received invalid RTP
+    // payload, dropping" warnings seen in the field, which cascade into
+    // decode errors, frozen video, and endless client-side reconnects. A
+    // queue here (same `leaky=downstream`/unbounded-time settings as
+    // srt-output-manager.js's own queue, see its own writeup of the
+    // identical thread-blocking symptom) gives intake ITS OWN thread, so a
+    // momentary CPU stall drops a few STALE frames from the queue instead
+    // of ever blocking the socket read.
+    '!', 'queue', 'leaky=downstream', 'max-size-buffers=0', 'max-size-bytes=0', 'max-size-time=1000000000',
+    '!', ...videoDepayParse, 'config-interval=-1',
     // Unlike hls-manager.js's passthrough (h264parse straight to hlssink),
     // this ACTUALLY decodes (decodebin auto-selects the right decoder for
     // whichever codec videoDepayParse above produced) then re-encodes at a
     // reduced resolution/bitrate -- the entire point of this module.
     '!', 'decodebin',
     '!', 'videoconvert', '!', 'videoscale', '!', 'videorate',
-    '!', `video/x-raw,width=${QC_PREVIEW_WIDTH},height=${QC_PREVIEW_HEIGHT},framerate=${QC_PREVIEW_FPS}/1`,
-    '!', 'x264enc', 'tune=zerolatency', 'speed-preset=ultrafast',
-    `bitrate=${QC_PREVIEW_VIDEO_BITRATE_KBPS}`, 'key-int-max=50', 'bframes=0',
+    // `format=I420` explicitly: openh264enc's sink pad only accepts I420
+    // raw video -- forcing it here (rather than leaving format negotiation
+    // implicit) guarantees videoconvert lands on exactly what it needs,
+    // regardless of whatever raw format decodebin's decoder happens to
+    // natively produce for this stream's codec.
+    '!', `video/x-raw,format=I420,width=${QC_PREVIEW_WIDTH},height=${QC_PREVIEW_HEIGHT},framerate=${QC_PREVIEW_FPS}/1`,
+    // `x264enc` (gst-plugins-ugly) is NOT installed in this image (confirmed
+    // via gst-inspect-1.0 -- only gst-plugins-bad's `openh264enc` is
+    // available) -- hence this encoder instead of the more commonly
+    // documented x264enc. Property names/units differ: `bitrate` here is in
+    // bits/sec (not kbit/s), `gop-size` is the keyframe interval (not
+    // `key-int-max`), and `complexity=0` is openh264's fastest/lowest-CPU
+    // preset (closest equivalent to x264enc's `speed-preset=ultrafast`).
+    // `rate-control=1` ('bitrate' mode) makes the `bitrate` property actually
+    // apply -- the element's own default ('quality' mode) ignores it.
+    // `gop-size` = 1 second of frames (not hls-manager.js's longer GOPs):
+    // a tighter keyframe interval means hlssink2 cuts shorter segments and
+    // any player/pipeline hiccup resyncs on the NEXT keyframe a lot sooner.
+    '!', 'openh264enc', `bitrate=${QC_PREVIEW_VIDEO_BITRATE_KBPS * 1000}`,
+    'rate-control=1', 'complexity=0', `gop-size=${QC_PREVIEW_FPS}`,
     '!', 'h264parse', 'config-interval=-1',
     // `alignment=au` required once an audio branch also muxes into the same
     // hlssink2-internal muxer -- see hls-manager.js's own writeup of this
@@ -221,7 +259,13 @@ async function startQcPreview(streamId, router, videoProducer, audioProducer) {
   if (audioConsumer) {
     gstArgs.push(
       'udpsrc', `port=${audioPort}`, `caps=${rtpCapsFor('audio', audioConsumer.rtpParameters)}`,
-      '!', 'rtpjitterbuffer', 'latency=20', '!', 'rtpopusdepay', '!', 'opusdec',
+      // Same queue/thread-decoupling rationale as the video branch above --
+      // cheap insurance even though audio transcode alone is rarely the
+      // bottleneck, so the audio branch never stalls the shared process in
+      // a way that starves the video branch's own thread scheduling.
+      '!', 'rtpjitterbuffer', 'latency=20',
+      '!', 'queue', 'leaky=downstream', 'max-size-buffers=0', 'max-size-bytes=0', 'max-size-time=1000000000',
+      '!', 'rtpopusdepay', '!', 'opusdec',
       '!', 'audioconvert', '!', 'audioresample',
       '!', 'voaacenc', `bitrate=${QC_PREVIEW_AUDIO_BITRATE}`, '!', 'aacparse',
       '!', 'hlssink.audio',
