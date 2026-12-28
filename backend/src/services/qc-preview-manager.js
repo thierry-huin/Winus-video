@@ -34,7 +34,7 @@
  * nginx/infra changes are needed.
  */
 
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const crypto = require('crypto');
 const dgram = require('dgram');
 const fs = require('fs');
@@ -133,6 +133,114 @@ function _videoDepayParse(videoMime) {
   return isHevc ? ['rtph265depay', '!', 'h265parse'] : ['rtph264depay', '!', 'h264parse'];
 }
 
+// ======================== Hardware-accel encoder detection ========================
+// This runs on several servers with different hardware (see the plan this
+// was extended from) -- rather than hardcoding one encoder, detect what's
+// actually usable on THIS machine once per process lifetime and prefer
+// hardware encoding when available, falling back to the software path
+// (openh264enc, the only backend actually exercised live so far) otherwise.
+// Decode stays on `decodebin` (software) for EVERY backend, deliberately --
+// wiring hardware decode correctly (NVDEC's NVMM memory surfaces, VAAPI's
+// own surface pool, needing extra convert elements whose exact names/
+// availability vary by GStreamer version) can't be verified without real
+// hardware in hand, while the encode step is both the simpler swap AND the
+// one `ps aux` showed dominating CPU cost (see the field measurements this
+// was built from). Hardware decode is a reasonable FUTURE follow-up once
+// this can be tested against real silicon.
+//
+// Detection checks for the DEVICE NODE, not just the GStreamer plugin being
+// registered: a container can have gst-plugins-bad's .so files present
+// (baked into the image) while having neither a GPU passed through nor its
+// driver installed on the host -- `gst-inspect-1.0 nvh264enc` can still
+// report the element as registered, but a pipeline using it will immediately
+// fail at runtime with no CUDA/NVENC device to attach to. Checking both
+// together (device node present AND element registered) avoids wasting a
+// pipeline start attempt on a backend that was never going to work.
+//
+// IMPORTANT CAVEAT: the nvh264enc/vaapih264enc property names/values below
+// are GStreamer's own widely-documented defaults, but have NOT been
+// exercised against real NVENC/VAAPI hardware yet (none was available when
+// this was written) -- exact property names/enum values have drifted
+// across GStreamer/driver versions in the past. This is why startQcPreview
+// below has an automatic runtime fallback: if a hardware backend's
+// gst-launch process exits abnormally within a few seconds of starting
+// (the signature of a rejected pipeline -- bad element/property/no device),
+// every future stream is immediately demoted to software and this one
+// retries right away, so a wrong property name here fails SAFE (one failed
+// attempt, logged clearly) instead of silently breaking QC preview on
+// whichever server first has real GPU hardware.
+const HARDWARE_FALLBACK_GRACE_MS = 4000;
+
+let _detectedBackend = null; // cache: 'nvenc' | 'vaapi' | 'software'
+
+function _gstElementExists(name) {
+  try {
+    return spawnSync('gst-inspect-1.0', [name], { stdio: 'ignore' }).status === 0;
+  } catch (_) {
+    return false;
+  }
+}
+
+function _detectEncoderBackend() {
+  if (_detectedBackend) return _detectedBackend;
+  if (fs.existsSync('/dev/nvidia0') && _gstElementExists('nvh264enc')) {
+    _detectedBackend = 'nvenc';
+  } else if (fs.existsSync('/dev/dri') && _gstElementExists('vaapih264enc')) {
+    _detectedBackend = 'vaapi';
+  } else {
+    _detectedBackend = 'software';
+  }
+  console.log(`[QcPreview] Encoder backend detected: ${_detectedBackend}`);
+  return _detectedBackend;
+}
+
+// Per-backend H.264 encode chain (gst-launch argv tokens for just the
+// encoder element + its properties -- caller still appends `h264parse` etc.
+// afterwards). `bitrateKbps` is already in kbit/s (the unit BOTH nvh264enc
+// and vaapih264enc use, unlike openh264enc's bits/sec -- see its own
+// comment below).
+function _encodeChain(backend, bitrateKbps, gopSize) {
+  if (backend === 'nvenc') {
+    return [
+      'nvh264enc', `bitrate=${bitrateKbps}`, `gop-size=${gopSize}`,
+      'rc-mode=cbr', 'preset=low-latency-hq', 'zerolatency=true',
+    ];
+  }
+  if (backend === 'vaapi') {
+    return [
+      'vaapih264enc', `bitrate=${bitrateKbps}`, `keyframe-period=${gopSize}`,
+      'rate-control=cbr',
+    ];
+  }
+  // Software fallback (openh264enc) -- the only backend actually verified
+  // live in production so far. `x264enc` (gst-plugins-ugly) is NOT
+  // installed in this image (confirmed via gst-inspect-1.0) -- hence this
+  // encoder instead of the more commonly documented x264enc. Property
+  // names/units differ from x264enc too: `bitrate` here is in bits/sec
+  // (not kbit/s, unlike the two hardware backends above), `gop-size` is
+  // the keyframe interval (not `key-int-max`), and `complexity=0` is
+  // openh264's fastest/lowest-CPU preset (closest equivalent to x264enc's
+  // `speed-preset=ultrafast`). `rate-control=1` ('bitrate' mode) makes the
+  // `bitrate` property actually apply -- the element's own default
+  // ('quality' mode) ignores it.
+  return [
+    'openh264enc', `bitrate=${bitrateKbps * 1000}`,
+    'rate-control=1', 'complexity=0', `gop-size=${gopSize}`,
+  ];
+}
+
+// Closes every mediasoup/filesystem resource a session holds -- shared by
+// both an explicit stopQcPreview() call AND the gst-launch 'exit' handler's
+// own cleanup-on-crash path below (the crash path has no process left to
+// kill, everything else is identical).
+function _closeSessionResources(s) {
+  try { s.videoConsumer?.close(); } catch (_) {}
+  try { s.audioConsumer?.close(); } catch (_) {}
+  try { s.videoTransport?.close(); } catch (_) {}
+  try { s.audioTransport?.close(); } catch (_) {}
+  try { fs.rmSync(s.dir, { recursive: true, force: true }); } catch (_) {}
+}
+
 /**
  * Start (or restart, if already running) the low-bitrate QC preview for
  * `streamId`. `router` is mediasoup's Router, `videoProducer`/
@@ -140,14 +248,21 @@ function _videoDepayParse(videoMime) {
  * null/undefined -- preview still works video-only). Returns the public
  * `/hls/qc/<key>/playlist.m3u8` URL path once gst-launch has been spawned
  * and its Consumers resumed.
+ *
+ * `_backendOverride` is INTERNAL ONLY -- used by the hardware-failure
+ * fallback below to force a retry on 'software' without re-running
+ * detection (which would just report the same now-known-bad backend
+ * again). Every real caller (mediasoup-manager.js) omits it and gets
+ * whatever `_detectEncoderBackend()` currently resolves to.
  */
-async function startQcPreview(streamId, router, videoProducer, audioProducer) {
+async function startQcPreview(streamId, router, videoProducer, audioProducer, _backendOverride) {
   await stopQcPreview(streamId); // idempotent: replace any previous session cleanly
 
   if (!videoProducer || videoProducer.closed) {
     throw new Error(`No video producer to preview for stream=${streamId}`);
   }
 
+  const backend = _backendOverride || _detectEncoderBackend();
   const key = _keyFor(streamId);
   const dir = path.join(HLS_DIR, 'qc', key);
   fs.mkdirSync(dir, { recursive: true });
@@ -235,20 +350,12 @@ async function startQcPreview(streamId, router, videoProducer, audioProducer) {
     // regardless of whatever raw format decodebin's decoder happens to
     // natively produce for this stream's codec.
     '!', `video/x-raw,format=I420,width=${QC_PREVIEW_WIDTH},height=${QC_PREVIEW_HEIGHT},framerate=${QC_PREVIEW_FPS}/1`,
-    // `x264enc` (gst-plugins-ugly) is NOT installed in this image (confirmed
-    // via gst-inspect-1.0 -- only gst-plugins-bad's `openh264enc` is
-    // available) -- hence this encoder instead of the more commonly
-    // documented x264enc. Property names/units differ: `bitrate` here is in
-    // bits/sec (not kbit/s), `gop-size` is the keyframe interval (not
-    // `key-int-max`), and `complexity=0` is openh264's fastest/lowest-CPU
-    // preset (closest equivalent to x264enc's `speed-preset=ultrafast`).
-    // `rate-control=1` ('bitrate' mode) makes the `bitrate` property actually
-    // apply -- the element's own default ('quality' mode) ignores it.
     // `gop-size` = 1 second of frames (not hls-manager.js's longer GOPs):
     // a tighter keyframe interval means hlssink2 cuts shorter segments and
     // any player/pipeline hiccup resyncs on the NEXT keyframe a lot sooner.
-    '!', 'openh264enc', `bitrate=${QC_PREVIEW_VIDEO_BITRATE_KBPS * 1000}`,
-    'rate-control=1', 'complexity=0', `gop-size=${QC_PREVIEW_FPS}`,
+    // See _encodeChain's own docs for why the actual encoder element
+    // differs by detected `backend` (software/nvenc/vaapi).
+    '!', ..._encodeChain(backend, QC_PREVIEW_VIDEO_BITRATE_KBPS, QC_PREVIEW_FPS),
     '!', 'h264parse', 'config-interval=-1',
     // `alignment=au` required once an audio branch also muxes into the same
     // hlssink2-internal muxer -- see hls-manager.js's own writeup of this
@@ -272,15 +379,39 @@ async function startQcPreview(streamId, router, videoProducer, audioProducer) {
     );
   }
 
+  const startedAt = Date.now();
   const proc = spawn('gst-launch-1.0', gstArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
   proc.stdout.on('data', (d) => console.log(`[QcPreview:${streamId}] ${d.toString().trim()}`));
   proc.stderr.on('data', (d) => console.log(`[QcPreview:${streamId}] ${d.toString().trim()}`));
-  proc.on('exit', (code) => {
-    console.log(`[QcPreview:${streamId}] gst-launch exited (code=${code})`);
-    if (sessions.get(streamId)?.process === proc) sessions.delete(streamId);
+  proc.on('exit', (code, signal) => {
+    console.log(`[QcPreview:${streamId}] gst-launch exited (code=${code}, signal=${signal}, backend=${backend})`);
+    const current = sessions.get(streamId);
+    const isCurrent = current?.process === proc;
+    // A `signal`-driven exit means something ELSE already called
+    // stopQcPreview() (SIGTERM, see below) -- that call already did this
+    // same cleanup and is the sole source of truth, so only clean up here
+    // for a genuine unprompted crash/rejection (no signal involved).
+    if (isCurrent) {
+      sessions.delete(streamId);
+      _closeSessionResources(current);
+    }
+    // Runtime fallback: a HARDWARE backend that dies this fast, on its own
+    // (no signal) with a nonzero code, means gst-launch itself rejected the
+    // pipeline (bad element/property name, no usable device, driver
+    // mismatch, etc. -- see _encodeChain's own "not yet verified live"
+    // caveat). Demote EVERY future stream to software immediately (not
+    // just this one -- the same bad backend would just fail again) and
+    // retry THIS stream right away, so a wrong hardware-encoder guess
+    // fails safe instead of leaving QC preview broken.
+    if (isCurrent && backend !== 'software' && !signal && code !== 0 && (Date.now() - startedAt) < HARDWARE_FALLBACK_GRACE_MS) {
+      console.error(`[QcPreview] ${streamId}: '${backend}' backend failed to start (exited after ${Date.now() - startedAt}ms) -- falling back to software encoding for all streams`);
+      _detectedBackend = 'software';
+      startQcPreview(streamId, router, videoProducer, audioProducer, 'software').catch((err) =>
+        console.error(`[QcPreview] ${streamId}: software fallback retry failed: ${err.message}`));
+    }
   });
 
-  sessions.set(streamId, { process: proc, videoTransport, audioTransport, videoConsumer, audioConsumer, key, dir });
+  sessions.set(streamId, { process: proc, videoTransport, audioTransport, videoConsumer, audioConsumer, key, dir, backend });
 
   // Resume only after gst-launch is spawned (udpsrc up), same margin of
   // safety as hls-manager.js/srt-output-manager.js.
@@ -292,7 +423,7 @@ async function startQcPreview(streamId, router, videoProducer, audioProducer) {
   // waiting for the publisher's encoder to keyframe on its own.
   await videoConsumer.requestKeyFrame();
 
-  console.log(`[QcPreview] ${streamId}: started (video=${videoPort}${audioPort ? ` audio=${audioPort}` : ''}) -> ${dir}`);
+  console.log(`[QcPreview] ${streamId}: started (backend=${backend}, video=${videoPort}${audioPort ? ` audio=${audioPort}` : ''}) -> ${dir}`);
   return getPlaylistUrl(streamId);
 }
 
@@ -305,11 +436,7 @@ function stopQcPreview(streamId) {
   if (!s) return;
   sessions.delete(streamId);
   try { s.process.kill('SIGTERM'); } catch (_) {}
-  try { s.videoConsumer?.close(); } catch (_) {}
-  try { s.audioConsumer?.close(); } catch (_) {}
-  try { s.videoTransport?.close(); } catch (_) {}
-  try { s.audioTransport?.close(); } catch (_) {}
-  try { fs.rmSync(s.dir, { recursive: true, force: true }); } catch (_) {}
+  _closeSessionResources(s);
   console.log(`[QcPreview] ${streamId}: stopped`);
 }
 
