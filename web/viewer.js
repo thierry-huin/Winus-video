@@ -115,6 +115,121 @@ function adminPanelHoldEnd() {
   // current (possibly stale-while-suspended) state -- refresh right away.
   if (wasSuspended) renderAdminStreamsList();
 }
+
+// ── Per-device admin "Streams" panel preferences: custom drag-and-drop
+// order of stream cards, and which ones have their audio mixer expanded
+// (vs collapsed down to just the title) -- explicitly per-browser/device,
+// NOT synced server-side, same "each workstation keeps its own layout"
+// convention as web/qc.js's own "qc-monitor-prefs".
+let adminStreamOrder = [];
+let adminHiddenMixers = new Set();
+try {
+  const savedAdminStreamPrefs = JSON.parse(localStorage.getItem('admin-stream-prefs') || 'null');
+  if (savedAdminStreamPrefs) {
+    if (Array.isArray(savedAdminStreamPrefs.order)) adminStreamOrder = savedAdminStreamPrefs.order;
+    if (Array.isArray(savedAdminStreamPrefs.hiddenMixers)) adminHiddenMixers = new Set(savedAdminStreamPrefs.hiddenMixers);
+  }
+} catch (_) {}
+
+function saveAdminStreamPrefs() {
+  try {
+    localStorage.setItem('admin-stream-prefs', JSON.stringify({
+      order: adminStreamOrder,
+      hiddenMixers: [...adminHiddenMixers],
+    }));
+  } catch (_) {}
+}
+
+// Orders `streams` by the admin's own saved drag-and-drop order (see
+// handleStreamDrop below). Any stream NOT yet in that saved order (e.g. one
+// that just went live for the first time) is appended at the end, keeping
+// its original relative position among other not-yet-ordered streams (a
+// stable sort, keyed by original index as the tiebreaker).
+function sortStreamsForAdmin(streams) {
+  const index = new Map(adminStreamOrder.map((id, i) => [id, i]));
+  return streams
+    .map((s, i) => ({ s, i }))
+    .sort((a, b) => {
+      const ai = index.has(a.s.streamId) ? index.get(a.s.streamId) : Infinity;
+      const bi = index.has(b.s.streamId) ? index.get(b.s.streamId) : Infinity;
+      return ai !== bi ? ai - bi : a.i - b.i;
+    })
+    .map(({ s }) => s);
+}
+
+// Checkbox next to each stream's title (see renderAdminStreamsList): when
+// unticked, the card collapses down to just its drag handle + checkbox +
+// title, hiding the links row and the whole audio mixer (PGM/Ambiente
+// faders, connected guests, Forzar cierre) -- lets an admin managing many
+// streams declutter down to only the ones they're actively mixing, without
+// losing track of which OTHER streams exist.
+function toggleMixerVisibility(streamId, visible) {
+  if (visible) adminHiddenMixers.delete(streamId);
+  else adminHiddenMixers.add(streamId);
+  saveAdminStreamPrefs();
+  renderAdminStreamsList();
+}
+
+// ── Drag-and-drop reordering of stream cards ──
+// Native HTML5 DnD, deliberately gated to start ONLY from the small ⠿
+// handle (see its onmousedown/onmouseup below, which flip the card's OWN
+// `draggable` attribute just-in-time) rather than making the whole card
+// draggable from anywhere -- a stream card is packed with its own
+// interactive controls (faders, push-to-talk buttons, the visibility
+// checkbox above), and a click-drag starting on any of those should never
+// be mistaken for a card-reorder gesture.
+let draggedStreamId = null;
+
+function handleStreamDragStart(event, streamId) {
+  draggedStreamId = streamId;
+  event.dataTransfer.effectAllowed = 'move';
+  // Firefox refuses to start a drag at all unless setData is called.
+  try { event.dataTransfer.setData('text/plain', streamId); } catch (_) {}
+  event.currentTarget.classList.add('dragging');
+  // Same "don't let a live re-render yank the DOM out from under an
+  // in-progress gesture" guard the volume faders already use (see
+  // adminPanelHoldStart's own docs) -- also gets its self-healing 4s
+  // timeout for free if dragend somehow never fires.
+  adminPanelHoldStart();
+}
+
+function handleStreamDragEnd(event) {
+  event.currentTarget.classList.remove('dragging');
+  event.currentTarget.setAttribute('draggable', 'false');
+  document.querySelectorAll('.stream-card.drag-over').forEach((el) => el.classList.remove('drag-over'));
+  draggedStreamId = null;
+  adminPanelHoldEnd();
+}
+
+function handleStreamDragEnter(event) {
+  event.preventDefault();
+  event.currentTarget.classList.add('drag-over');
+}
+
+function handleStreamDragLeave(event) {
+  event.currentTarget.classList.remove('drag-over');
+}
+
+function handleStreamDrop(event, targetStreamId) {
+  event.preventDefault();
+  event.currentTarget.classList.remove('drag-over');
+  const draggedId = draggedStreamId;
+  if (!draggedId || draggedId === targetStreamId) return;
+  // Snapshot the CURRENT on-screen order (not just adminStreamOrder, which
+  // may not yet mention every live stream) so the drop always reflects
+  // exactly what the admin just saw and dragged, regardless of how many
+  // streams have never been manually reordered before.
+  const order = sortStreamsForAdmin(lastStreams).map((s) => s.streamId);
+  const fromIdx = order.indexOf(draggedId);
+  if (fromIdx === -1) return;
+  order.splice(fromIdx, 1);
+  const toIdx = order.indexOf(targetStreamId);
+  order.splice(toIdx === -1 ? order.length : toIdx, 0, draggedId);
+  adminStreamOrder = order;
+  saveAdminStreamPrefs();
+  renderAdminStreamsList();
+}
+
 // Optional display name the viewer can type ("Tu nombre" field near Mic/Talkback)
 // so the admin's PGM slot list shows something more useful than the account
 // username -- especially for guest links, where peerUser is the same generic
@@ -2012,7 +2127,7 @@ function renderAdminStreamsList() {
   // signaling.js), so this can never be bypassed by tampering with the UI.
   const isAdmin = ['admin', 'superadmin'].includes(userRole);
   const isPublisher = userRole === 'publisher';
-  container.innerHTML = lastStreams.map(s => {
+  container.innerHTML = sortStreamsForAdmin(lastStreams).map(s => {
     const label = s.streamName || s.streamId.replace('stream-', 'CH ');
     const canManage = isAdmin || (isPublisher && s.metadata?.user === currentUsername);
     const forceStopBtn = isAdmin ? `
@@ -2040,15 +2155,38 @@ function renderAdminStreamsList() {
         ${renderConnectedGuests(s)}
         ${forceStopBtn}
       </div>` : '';
-    return `
-    <div class="stream-card">
-      <div class="stream-card-title">${label}</div>
+    // Per-device "which mixers do I want to see" checkbox (see
+    // toggleMixerVisibility) -- unticked collapses the card down to just
+    // this header row (drag handle + checkbox + title), hiding the links
+    // row and the whole mixer/side column below.
+    const mixerVisible = !adminHiddenMixers.has(s.streamId);
+    const body = mixerVisible ? `
       <div class="stream-card-links-row">${linkButtons}${hlsLinkButton}</div>
       ${canManage ? renderTalkbackStatus(s) : ''}
       <div class="stream-card-mixer-row">
         <div class="stream-card-mixer-main">${canManage ? renderPgmSlots(s) : ''}</div>
         ${sideColumn}
+      </div>` : '';
+    // Drag-and-drop reordering (see handleStreamDrop et al.): `draggable`
+    // starts as "false" and only the small ⠿ handle flips it to "true" for
+    // the duration of the gesture (see the handle's own onmousedown/
+    // onmouseup below) -- see those functions' own docs for why the whole
+    // card isn't draggable from anywhere.
+    return `
+    <div class="stream-card" draggable="false"
+      ondragstart="handleStreamDragStart(event, '${s.streamId}')" ondragend="handleStreamDragEnd(event)"
+      ondragover="event.preventDefault()" ondragenter="handleStreamDragEnter(event)" ondragleave="handleStreamDragLeave(event)"
+      ondrop="handleStreamDrop(event, '${s.streamId}')">
+      <div class="stream-card-header">
+        <span class="stream-card-drag-handle" title="Arrastrar para reordenar"
+          onmousedown="this.closest('.stream-card').setAttribute('draggable','true')"
+          onmouseup="this.closest('.stream-card').setAttribute('draggable','false')">⠿</span>
+        <label class="stream-card-visibility-toggle" title="${mixerVisible ? 'Ocultar mezclador de audio' : 'Mostrar mezclador de audio'}">
+          <input type="checkbox" ${mixerVisible ? 'checked' : ''} onchange="toggleMixerVisibility('${s.streamId}', this.checked)">
+          <span class="stream-card-title">${label}</span>
+        </label>
       </div>
+      ${body}
     </div>`;
   }).join('');
 }

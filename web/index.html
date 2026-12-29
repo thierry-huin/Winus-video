@@ -175,6 +175,32 @@
     #admin-stream-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(460px, 1fr)); gap: var(--space-md); }
     .stream-card { background: var(--color-well); border: 1px solid var(--color-border); border-radius: var(--radius-md); padding: var(--space-md); }
     .stream-card-title { font-weight: var(--font-weight-bold); font-size: var(--text-md); overflow-wrap: anywhere; margin-bottom: var(--space-sm); }
+    /* Drag-and-drop reordering + "which mixers do I want to see" checkbox
+       (see handleStreamDrop/toggleMixerVisibility in viewer.js). The drag
+       handle only flips its OWN card's draggable attribute to true for the
+       duration of a press (see the handle's inline onmousedown/onmouseup),
+       so dragging never fires from a click anywhere else in the card. */
+    .stream-card-header { display: flex; align-items: center; gap: var(--space-sm); margin-bottom: var(--space-sm); }
+    .stream-card-header .stream-card-title { margin-bottom: 0; }
+    .stream-card-drag-handle { cursor: grab; color: var(--color-text-muted); font-size: var(--text-lg); line-height: 1; user-select: none; flex-shrink: 0; padding: 0 var(--space-2xs); }
+    .stream-card-drag-handle:active { cursor: grabbing; }
+    .stream-card-visibility-toggle { display: flex; align-items: center; gap: var(--space-xs); cursor: pointer; flex: 1; min-width: 0; }
+    .stream-card-visibility-toggle input[type=checkbox] { flex-shrink: 0; }
+    .stream-card.dragging { opacity: 0.4; }
+    .stream-card.drag-over { outline: 2px dashed var(--color-select); outline-offset: 2px; }
+    /* Drag-and-drop reordering + "which mixers do I want to see" checkbox
+       (see handleStreamDrop/toggleMixerVisibility in viewer.js). The drag
+       handle only flips its OWN card's draggable attribute to true for the
+       duration of a press (see the handle's inline onmousedown/onmouseup),
+       so dragging never fires from a click anywhere else in the card. */
+    .stream-card-header { display: flex; align-items: center; gap: var(--space-sm); margin-bottom: var(--space-sm); }
+    .stream-card-header .stream-card-title { margin-bottom: 0; }
+    .stream-card-drag-handle { cursor: grab; color: var(--color-text-muted); font-size: var(--text-lg); line-height: 1; user-select: none; flex-shrink: 0; padding: 0 var(--space-2xs); }
+    .stream-card-drag-handle:active { cursor: grabbing; }
+    .stream-card-visibility-toggle { display: flex; align-items: center; gap: var(--space-xs); cursor: pointer; flex: 1; min-width: 0; }
+    .stream-card-visibility-toggle input[type=checkbox] { flex-shrink: 0; }
+    .stream-card.dragging { opacity: 0.4; }
+    .stream-card.drag-over { outline: 2px dashed var(--color-select); outline-offset: 2px; }
     /* "Encima de los faders": guest link + HLS link buttons. */
     .stream-card-links-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-sm); margin-bottom: var(--space-sm); }
     .stream-card-mixer-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--space-md); }
@@ -461,6 +487,6 @@
   </div><!-- /main-screen -->
 
   <script src="mediasoup-client.min.js?v=45"></script>
-  <script src="viewer.js?v=51"></script>
+  <script src="viewer.js?v=52"></script>
 </body>
 </html>
